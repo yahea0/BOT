@@ -60,7 +60,7 @@ class BotAccessibilityService : AccessibilityService() {
     }
 
     suspend fun captureScreenBitmap(): Bitmap? {
-        return withTimeoutOrNull(5000L) {
+        return withTimeoutOrNull(4500L) {
             suspendCancellableCoroutine { cont ->
                 try {
                     takeScreenshot(
@@ -95,25 +95,36 @@ class BotAccessibilityService : AccessibilityService() {
         }
     }
 
-    suspend fun tap(x: Float, y: Float, durationMs: Long = 75L): Boolean {
+    suspend fun tap(x: Float, y: Float, durationMs: Long = 65L): Boolean {
         val (cx, cy) = clampToScreen(x, y)
         val path = Path().apply { moveTo(cx, cy) }
         val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(30L, 400L))
         return dispatchSingleGesture(GestureDescription.Builder().addStroke(stroke).build())
     }
 
+    /**
+     * يحول النسبة المئوية (0..1000) إلى إحداثيات الشاشة الحقيقية بدقة 100% مهما كانت درجة ضغط الصورة
+     */
+    suspend fun tapNormalized(xThousand: Float, yThousand: Float): Pair<Boolean, Pair<Int, Int>> {
+        val dm = resources.displayMetrics
+        val realX = (xThousand.coerceIn(0f, 1000f) / 1000f) * dm.widthPixels.toFloat()
+        val realY = (yThousand.coerceIn(0f, 1000f) / 1000f) * dm.heightPixels.toFloat()
+        val ok = tap(realX, realY)
+        return ok to (realX.toInt() to realY.toInt())
+    }
+
     suspend fun doubleTap(x: Float, y: Float): Boolean {
         val (cx, cy) = clampToScreen(x, y)
         val path1 = Path().apply { moveTo(cx, cy) }
         val path2 = Path().apply { moveTo(cx, cy) }
-        val s1 = GestureDescription.StrokeDescription(path1, 0L, 60L)
-        val s2 = GestureDescription.StrokeDescription(path2, 130L, 60L)
+        val s1 = GestureDescription.StrokeDescription(path1, 0L, 55L)
+        val s2 = GestureDescription.StrokeDescription(path2, 120L, 55L)
         return dispatchSingleGesture(
             GestureDescription.Builder().addStroke(s1).addStroke(s2).build()
         )
     }
 
-    suspend fun longPress(x: Float, y: Float, durationMs: Long = 750L): Boolean {
+    suspend fun longPress(x: Float, y: Float, durationMs: Long = 700L): Boolean {
         val (cx, cy) = clampToScreen(x, y)
         val path = Path().apply { moveTo(cx, cy) }
         val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(400L, 2500L))
@@ -125,7 +136,7 @@ class BotAccessibilityService : AccessibilityService() {
         startY: Float,
         endX: Float,
         endY: Float,
-        durationMs: Long = 420L
+        durationMs: Long = 340L
     ): Boolean {
         val (sx, sy) = clampToScreen(startX, startY)
         val (ex, ey) = clampToScreen(endX, endY)
@@ -142,11 +153,11 @@ class BotAccessibilityService : AccessibilityService() {
         val w = dm.widthPixels.toFloat()
         val h = dm.heightPixels.toFloat()
         return when (direction.lowercase()) {
-            "down" -> swipe(w * 0.5f, h * 0.72f, w * 0.5f, h * 0.28f, 380L)
-            "up" -> swipe(w * 0.5f, h * 0.28f, w * 0.5f, h * 0.72f, 380L)
-            "left" -> swipe(w * 0.80f, h * 0.5f, w * 0.20f, h * 0.5f, 350L)
-            "right" -> swipe(w * 0.20f, h * 0.5f, w * 0.80f, h * 0.5f, 350L)
-            else -> swipe(w * 0.5f, h * 0.70f, w * 0.5f, h * 0.30f, 380L)
+            "down" -> swipe(w * 0.5f, h * 0.72f, w * 0.5f, h * 0.28f, 320L)
+            "up" -> swipe(w * 0.5f, h * 0.28f, w * 0.5f, h * 0.72f, 320L)
+            "left" -> swipe(w * 0.80f, h * 0.5f, w * 0.20f, h * 0.5f, 300L)
+            "right" -> swipe(w * 0.20f, h * 0.5f, w * 0.80f, h * 0.5f, 300L)
+            else -> swipe(w * 0.5f, h * 0.70f, w * 0.5f, h * 0.30f, 320L)
         }
     }
 
@@ -306,8 +317,7 @@ class BotAccessibilityService : AccessibilityService() {
         val dm = resources.displayMetrics
         val pkg = rootInActiveWindow?.packageName?.toString() ?: _currentPackage.value
         val sb = StringBuilder()
-        sb.append("أبعاد الشاشة: ${dm.widthPixels}x${dm.heightPixels} | التطبيق الحالي: $pkg\n")
-        sb.append("العناصر المرئية التفاعلية:\n")
+        sb.append("الشاشة الحقيقية: ${dm.widthPixels}x${dm.heightPixels} | التطبيق: $pkg\n")
 
         val nodes = collectAllAccessibleNodes()
         var count = 0
@@ -328,23 +338,22 @@ class BotAccessibilityService : AccessibilityService() {
 
             val cls = node.className?.toString()?.substringAfterLast(".") ?: "View"
             val flags = buildList {
-                if (node.isClickable) add("clickable")
-                if (node.isEditable) add("editable")
-                if (node.isScrollable) add("scrollable")
+                if (node.isClickable) add("click")
+                if (node.isEditable) add("edit")
+                if (node.isScrollable) add("scroll")
                 if (node.isChecked) add("checked")
-                if (node.isFocused) add("focused")
             }.joinToString(",")
 
             sb.append("[$count] $cls")
-            if (text.isNotEmpty()) sb.append(" text=\"${text.take(70)}\"")
-            if (desc.isNotEmpty()) sb.append(" desc=\"${desc.take(70)}\"")
-            if (hint.isNotEmpty()) sb.append(" hint=\"${hint.take(40)}\"")
+            if (text.isNotEmpty()) sb.append(" t=\"${text.take(60)}\"")
+            if (desc.isNotEmpty()) sb.append(" d=\"${desc.take(50)}\"")
+            if (hint.isNotEmpty()) sb.append(" h=\"${hint.take(30)}\"")
             if (viewId.isNotEmpty()) sb.append(" id=$viewId")
             if (flags.isNotEmpty()) sb.append(" [$flags]")
-            sb.append(" center=(${rect.centerX()},${rect.centerY()}) bounds=[${rect.left},${rect.top},${rect.right},${rect.bottom}]\n")
+            sb.append(" center=(${rect.centerX()},${rect.centerY()})\n")
 
             count++
-            if (count >= 110) break
+            if (count >= 95) break
         }
         return sb.toString()
     }
@@ -353,9 +362,7 @@ class BotAccessibilityService : AccessibilityService() {
         val result = mutableListOf<AccessibilityNodeInfo>()
         val roots = mutableListOf<AccessibilityNodeInfo>()
         try {
-            windows.forEach { w ->
-                w.root?.let { roots.add(it) }
-            }
+            windows.forEach { w -> w.root?.let { roots.add(it) } }
         } catch (_: Exception) {
         }
         if (roots.isEmpty()) {
@@ -363,7 +370,7 @@ class BotAccessibilityService : AccessibilityService() {
         }
         val queue = ArrayDeque<AccessibilityNodeInfo>(roots)
         var visited = 0
-        while (queue.isNotEmpty() && visited < 450) {
+        while (queue.isNotEmpty() && visited < 400) {
             val current = queue.removeFirst()
             visited++
             result.add(current)
@@ -375,7 +382,7 @@ class BotAccessibilityService : AccessibilityService() {
     }
 
     private suspend fun dispatchSingleGesture(gesture: GestureDescription): Boolean {
-        return withTimeoutOrNull(4000L) {
+        return withTimeoutOrNull(3500L) {
             suspendCancellableCoroutine { cont ->
                 val dispatched = dispatchGesture(
                     gesture,
