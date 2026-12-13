@@ -24,12 +24,12 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.floatOrNull
 import kotlinx.serialization.json.intOrNull
@@ -133,9 +133,7 @@ class AgentEngine(
                 id = UUID.randomUUID().toString(),
                 botId = bot.id,
                 role = "user",
-                text = userText.trim().ifEmpty {
-                    if (attachCurrentScreenSnapshot) "انظر إلى الشاشة الحالية وساعدني" else "تحليل المرفقات"
-                },
+                text = userText.trim().ifEmpty { if (attachCurrentScreenSnapshot) "انظر إلى الشاشة الحالية وساعدني" else "تحليل المرفقات" },
                 attachmentsJson = json.encodeToString(attachmentItems),
                 timestampMs = System.currentTimeMillis()
             )
@@ -206,7 +204,7 @@ class AgentEngine(
             ).toMutableList()
 
             val accService = BotAccessibilityService.instance
-            if ((attachCurrentScreenSnapshot || bot.phoneControlEnabled) && accService != null && contentsMutable.isNotEmpty()) {
+            if ((attachCurrentScreenSnapshot || bot.liveVisionEnabled) && accService != null && contentsMutable.isNotEmpty()) {
                 val now = System.currentTimeMillis()
                 val screenB64: String?
                 val hierarchy: String?
@@ -259,6 +257,7 @@ class AgentEngine(
 
             var finalAnswerText = ""
             var lastRawParts = "[]"
+
             val maxAgentSteps = if (bot.phoneControlEnabled) 18 else 6
 
             for (step in 1..maxAgentSteps) {
@@ -274,7 +273,10 @@ class AgentEngine(
                     systemInstructionText = buildDynamicSystemInstruction(bot)
                 )
 
-                val turn = result.getOrElse { err -> throw err }
+                val turn = result.getOrElse { err ->
+                    throw err
+                }
+
                 _state.value = _state.value.copy(lastUsedKeyLabel = turn.usedKeyLabel)
 
                 if (!turn.thoughtsText.isNullOrBlank()) {
@@ -378,11 +380,12 @@ class AgentEngine(
             _state.value = _state.value.copy(isRunning = false, statusText = "تم الإيقاف")
             throw ce
         } catch (e: Exception) {
+            val cleanErr = e.message?.trim().orEmpty().ifEmpty { "خطأ غير متوقع أثناء الاتصال." }
             val errMessage = ChatMessageEntity(
                 id = UUID.randomUUID().toString(),
                 botId = bot.id,
                 role = "model",
-                text = "حدث خطأ أثناء التنفيذ: ${e.message ?: "خطأ غير متوقع"}",
+                text = cleanErr,
                 timestampMs = System.currentTimeMillis()
             )
             messageDao.upsert(errMessage)
@@ -805,7 +808,7 @@ class AgentEngine(
         if (bot.webSearchEnabled) {
             list += toolSchema(
                 "web_search",
-                "يبحث في الإنترنت عبر Google Search ويعيد أحدث النتائج والمصادر.",
+                "يبحث في الإنترنت ويعيد أحدث النتائج والمصادر المباشرة.",
                 props = mapOf("query" to "STRING"),
                 required = listOf("query")
             )
