@@ -3,6 +3,7 @@ package com.yahea.bot.ui
 import android.app.Application
 import android.content.ComponentName
 import android.net.Uri
+import android.os.PowerManager
 import android.provider.Settings
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -85,6 +86,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _overlayEnabled = MutableStateFlow(false)
     val overlayEnabled: StateFlow<Boolean> = _overlayEnabled.asStateFlow()
 
+    private val _batteryOptimizationIgnored = MutableStateFlow(false)
+    val batteryOptimizationIgnored: StateFlow<Boolean> = _batteryOptimizationIgnored.asStateFlow()
+
+    private val _customRelayUrl = MutableStateFlow(container.geminiClient.getCustomRelayUrl())
+    val customRelayUrl: StateFlow<String> = _customRelayUrl.asStateFlow()
+
     private val _toastMessage = MutableStateFlow<String?>(null)
     val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
 
@@ -106,6 +113,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val ctx = getApplication<Application>()
         _overlayEnabled.value = Settings.canDrawOverlays(ctx)
         _accessibilityEnabled.value = BotAccessibilityService.isRunning.value || isAccessibilitySettingsEnabled()
+        val pm = ctx.getSystemService(PowerManager::class.java)
+        _batteryOptimizationIgnored.value = pm.isIgnoringBatteryOptimizations(ctx.packageName)
     }
 
     private fun isAccessibilitySettingsEnabled(): Boolean {
@@ -126,6 +135,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _toastMessage.value = msg
     }
 
+    fun saveCustomRelayUrl(url: String) {
+        container.geminiClient.setCustomRelayUrl(url)
+        _customRelayUrl.value = container.geminiClient.getCustomRelayUrl()
+        _toastMessage.value = if (url.isBlank()) {
+            "تم الرجوع للاتصال المباشر المسرّع."
+        } else {
+            "تم حفظ عنوان الوسيط المسرّع."
+        }
+    }
+
     fun selectBot(botId: String) {
         _selectedBotId.value = botId
     }
@@ -140,6 +159,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         thinkingBudget: Int,
         includeThoughts: Boolean,
         temperature: Float?,
+        contextTokenLimit: Int,
         webSearchEnabled: Boolean,
         phoneControlEnabled: Boolean,
         liveVisionEnabled: Boolean,
@@ -168,6 +188,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 thinkingBudget = thinkingBudget,
                 includeThoughts = includeThoughts,
                 temperature = temperature,
+                contextTokenLimit = contextTokenLimit.coerceIn(8192, 2_000_000),
                 webSearchEnabled = webSearchEnabled,
                 phoneControlEnabled = phoneControlEnabled,
                 liveVisionEnabled = liveVisionEnabled,
@@ -220,14 +241,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun sendMessage(text: String, attachScreen: Boolean = false) {
         val bot = activeBot.value ?: return
-        val atts = _pendingAttachments.value
+        val currentAtts = _pendingAttachments.value
+        if (currentAtts.any { it.isPreparing }) {
+            _toastMessage.value = "يرجى الانتظار لحظة حتى يكتمل تجهيز الملف/الصورة..."
+            return
+        }
         _pendingAttachments.value = emptyList()
         container.agentEngine.sendUserPrompt(
             botId = bot.id,
             userText = text,
-            pendingAttachments = atts,
+            pendingAttachments = currentAtts,
             attachCurrentScreenSnapshot = attachScreen
         )
+    }
+
+    fun retryMessage(message: ChatMessageEntity) {
+        val bot = activeBot.value ?: return
+        container.agentEngine.retryMessage(bot.id, message)
     }
 
     fun toggleDirectVoiceTalk() {
@@ -272,25 +302,61 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun addAttachmentFromUri(uri: Uri) {
+        val ctx = getApplication<Application>()
+        val tempId = UUID.randomUUID().toString()
+        val displayName = FileUtils.queryDisplayName(ctx, uri) ?: "جاري التحميل..."
+        val mime = ctx.contentResolver.getType(uri) ?: "application/octet-stream"
+
+        // إظهار علامة التحميل فوراً أثناء النسخ والضغط
+        val placeholder = PendingAttachment(
+            id = tempId,
+            localPath = "",
+            displayName = displayName,
+            mimeType = mime,
+            sizeBytes = 0L,
+            isImage = mime.startsWith("image/"),
+            isPreparing = true
+        )
+        _pendingAttachments.value = _pendingAttachments.value + placeholder
+
         viewModelScope.launch(Dispatchers.IO) {
-            val att = FileUtils.copyUriToInternalAttachment(getApplication(), uri)
-            if (att != null) {
-                _pendingAttachments.value = _pendingAttachments.value + att
+            val ready = FileUtils.copyUriToInternalAttachment(ctx, uri, forcedId = tempId)
+            if (ready != null) {
+                _pendingAttachments.value = _pendingAttachments.value.map {
+                    if (it.id == tempId) ready else it
+                }
             } else {
+                _pendingAttachments.value = _pendingAttachments.value.filterNot { it.id == tempId }
                 _toastMessage.value = "تعذر قراءة الملف المحدد."
             }
         }
     }
 
     fun addCameraCapturedFile(file: File) {
+        val tempId = UUID.randomUUID().toString()
+        val placeholder = PendingAttachment(
+            id = tempId,
+            localPath = "",
+            displayName = file.name,
+            mimeType = "image/jpeg",
+            sizeBytes = 0L,
+            isImage = true,
+            isPreparing = true
+        )
+        _pendingAttachments.value = _pendingAttachments.value + placeholder
+
         viewModelScope.launch(Dispatchers.IO) {
             if (file.exists() && file.length() > 0) {
                 val uri = Uri.fromFile(file)
-                val att = FileUtils.copyUriToInternalAttachment(getApplication(), uri)
-                if (att != null) {
-                    _pendingAttachments.value = _pendingAttachments.value + att
+                val ready = FileUtils.copyUriToInternalAttachment(getApplication(), uri, forcedId = tempId)
+                if (ready != null) {
+                    _pendingAttachments.value = _pendingAttachments.value.map {
+                        if (it.id == tempId) ready else it
+                    }
+                    return@launch
                 }
             }
+            _pendingAttachments.value = _pendingAttachments.value.filterNot { it.id == tempId }
         }
     }
 
