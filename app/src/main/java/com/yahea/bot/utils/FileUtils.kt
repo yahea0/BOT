@@ -30,7 +30,11 @@ object FileUtils {
         return File(context.filesDir, "attachments").apply { mkdirs() }
     }
 
-    fun copyUriToInternalAttachment(context: Context, uri: Uri): PendingAttachment? {
+    fun copyUriToInternalAttachment(
+        context: Context,
+        uri: Uri,
+        forcedId: String? = null
+    ): PendingAttachment? {
         return try {
             val resolver = context.contentResolver
             val detectedMime = resolver.getType(uri) ?: "application/octet-stream"
@@ -40,18 +44,19 @@ object FileUtils {
                 displayName = "$displayName.$ext"
             }
 
-            val id = UUID.randomUUID().toString()
+            val id = forcedId ?: UUID.randomUUID().toString()
             val safeName = displayName.replace(Regex("[^a-zA-Z0-9._\\-\\u0600-\\u06FF]"), "_")
-            val destFile = File(attachmentsDir(context), "${id}_$safeName")
 
             if (detectedMime.startsWith("image/")) {
-                // ضغط ذكي للصور لتسريع الإرسال لـ Gemini مع الحفاظ على الوضوح
                 val bytes = resolver.openInputStream(uri)?.use { it.readBytes() } ?: return null
                 val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
                 if (decoded != null) {
-                    val scaled = scaleBitmapIfNeeded(decoded, 1600)
+                    // ضغط WEBP_LOSSY يقلل حجم الصورة بنسبة ~35-50% للرفع السريع على الإنترنت الضعيف مع وضوح عالٍ
+                    val scaled = scaleBitmapIfNeeded(decoded, 1280)
+                    val webpName = safeName.substringBeforeLast('.') + ".webp"
+                    val destFile = File(attachmentsDir(context), "${id}_$webpName")
                     FileOutputStream(destFile).use { out ->
-                        scaled.compress(Bitmap.CompressFormat.JPEG, 88, out)
+                        scaled.compress(Bitmap.CompressFormat.WEBP_LOSSY, 76, out)
                     }
                     if (scaled !== decoded) decoded.recycle()
                     scaled.recycle()
@@ -59,13 +64,15 @@ object FileUtils {
                         id = id,
                         localPath = destFile.absolutePath,
                         displayName = displayName,
-                        mimeType = "image/jpeg",
+                        mimeType = "image/webp",
                         sizeBytes = destFile.length(),
-                        isImage = true
+                        isImage = true,
+                        isPreparing = false
                     )
                 }
             }
 
+            val destFile = File(attachmentsDir(context), "${id}_$safeName")
             resolver.openInputStream(uri)?.use { input ->
                 FileOutputStream(destFile).use { output ->
                     input.copyTo(output)
@@ -78,30 +85,21 @@ object FileUtils {
                 displayName = displayName,
                 mimeType = detectedMime,
                 sizeBytes = destFile.length(),
-                isImage = detectedMime.startsWith("image/")
+                isImage = detectedMime.startsWith("image/"),
+                isPreparing = false
             )
         } catch (_: Exception) {
             null
         }
     }
 
-    fun saveBitmapAsAttachment(context: Context, bitmap: Bitmap, prefix: String = "screen"): PendingAttachment {
-        val id = UUID.randomUUID().toString()
-        val name = "${prefix}_${System.currentTimeMillis()}.jpg"
-        val file = File(attachmentsDir(context), "${id}_$name")
-        val scaled = scaleBitmapIfNeeded(bitmap, 1440)
-        FileOutputStream(file).use { out ->
-            scaled.compress(Bitmap.CompressFormat.JPEG, 85, out)
+    fun readFileTextSafe(localPath: String, maxChars: Int = 500_000): String {
+        return try {
+            val f = File(localPath)
+            if (f.exists()) f.readText().take(maxChars) else ""
+        } catch (_: Exception) {
+            ""
         }
-        if (scaled !== bitmap) scaled.recycle()
-        return PendingAttachment(
-            id = id,
-            localPath = file.absolutePath,
-            displayName = name,
-            mimeType = "image/jpeg",
-            sizeBytes = file.length(),
-            isImage = true
-        )
     }
 
     fun createCameraTempFileAndUri(context: Context): Pair<File, Uri> {
@@ -254,15 +252,24 @@ object FileUtils {
             "json" -> "application/json"
             "csv" -> "text/csv"
             "html", "htm" -> "text/html"
-            "pdf" -> "application/pdf"
             "png" -> "image/png"
             "jpg", "jpeg" -> "image/jpeg"
             "webp" -> "image/webp"
-            "svg" -> "image/svg+xml"
+            "pdf" -> "application/pdf"
             "kt", "py", "js", "xml" -> "text/plain"
-            else -> MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+            else -> MimeTypeMap.getSingleton().getExtensionFromMimeType(ext)?.let { ext }
+                ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+                ?: "application/octet-stream"
         }
     }
+
+    fun isHtmlAttachment(item: AttachmentItemLike): Boolean {
+        return item.name.endsWith(".html", ignoreCase = true) ||
+            item.name.endsWith(".htm", ignoreCase = true) ||
+            item.mime.equals("text/html", ignoreCase = true)
+    }
+
+    data class AttachmentItemLike(val name: String, val mime: String)
 
     private fun scaleBitmapIfNeeded(bitmap: Bitmap, maxDim: Int): Bitmap {
         val w = bitmap.width
@@ -272,7 +279,7 @@ object FileUtils {
         return Bitmap.createScaledBitmap(bitmap, (w * ratio).toInt().coerceAtLeast(1), (h * ratio).toInt().coerceAtLeast(1), true)
     }
 
-    private fun queryDisplayName(context: Context, uri: Uri): String? {
+    fun queryDisplayName(context: Context, uri: Uri): String? {
         context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
             if (c.moveToFirst()) {
                 val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
