@@ -1,5 +1,6 @@
 package com.yahea.bot.ui.screens
 
+import android.annotation.SuppressLint
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
@@ -38,6 +39,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -88,6 +90,7 @@ import com.yahea.bot.ui.theme.GlassPrimaryButton
 import com.yahea.bot.ui.theme.GlassSecondaryButton
 import com.yahea.bot.ui.theme.MonoColors
 import java.io.File
+import java.text.NumberFormat
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -112,9 +115,11 @@ fun KeysAndModelsSheet(
     val models by viewModel.models.collectAsState()
     val isFetching by viewModel.isFetchingModels.collectAsState()
     val isTesting by viewModel.isTestingKeys.collectAsState()
+    val currentRelay by viewModel.customRelayUrl.collectAsState()
 
     var bulkKeysInput by remember { mutableStateOf("") }
     var modelSearch by remember { mutableStateOf("") }
+    var relayInput by remember(currentRelay) { mutableStateOf(currentRelay) }
     var selectedTab by remember { mutableIntStateOf(0) }
 
     val keyFilePicker = rememberLauncherForActivityResult(
@@ -132,11 +137,11 @@ fun KeysAndModelsSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .fillMaxHeight(0.88f)
+                .fillMaxHeight(0.90f)
                 .padding(horizontal = 16.dp, vertical = 8.dp)
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                Text("مفاتيح Gemini والنماذج", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = MonoColors.PureWhite)
+                Text("مفاتيح Gemini والنماذج والاتصال", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = MonoColors.PureWhite)
                 Spacer(Modifier.weight(1f))
                 IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, null, tint = MonoColors.PureWhite) }
             }
@@ -152,7 +157,7 @@ fun KeysAndModelsSheet(
                         "المفاتيح (${apiKeys.size})",
                         color = MonoColors.PureWhite,
                         fontWeight = FontWeight.Bold,
-                        fontSize = 13.sp,
+                        fontSize = 12.sp,
                         modifier = Modifier.align(Alignment.Center)
                     )
                 }
@@ -166,7 +171,21 @@ fun KeysAndModelsSheet(
                         "النماذج (${models.size})",
                         color = MonoColors.PureWhite,
                         fontWeight = FontWeight.Bold,
-                        fontSize = 13.sp,
+                        fontSize = 12.sp,
+                        modifier = Modifier.align(Alignment.Center)
+                    )
+                }
+                GlassContainer(
+                    brightVariant = selectedTab == 2,
+                    padding = 10.dp,
+                    onClick = { selectedTab = 2 },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(
+                        "السرعة/الوسيط",
+                        color = MonoColors.PureWhite,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.sp,
                         modifier = Modifier.align(Alignment.Center)
                     )
                 }
@@ -174,191 +193,257 @@ fun KeysAndModelsSheet(
 
             Spacer(Modifier.height(12.dp))
 
-            if (selectedTab == 0) {
-                val activeCount = apiKeys.count { it.status == KeyStatus.ACTIVE.name }
-                val cdCount = apiKeys.count { it.status == KeyStatus.COOLDOWN_RPM.name }
-                val exhCount = apiKeys.count { it.status == KeyStatus.EXHAUSTED_RPD.name }
-                val invCount = apiKeys.count { it.status == KeyStatus.INVALID.name }
+            when (selectedTab) {
+                0 -> {
+                    val activeCount = apiKeys.count { it.status == KeyStatus.ACTIVE.name }
+                    val cdCount = apiKeys.count { it.status == KeyStatus.COOLDOWN_RPM.name }
+                    val exhCount = apiKeys.count { it.status == KeyStatus.EXHAUSTED_RPD.name }
+                    val invCount = apiKeys.count { it.status == KeyStatus.INVALID.name }
 
-                GlassContainer(padding = 10.dp, modifier = Modifier.fillMaxWidth()) {
-                    Text(
-                        "نشط: $activeCount  •  استراحة: $cdCount  •  نفد يومياً: $exhCount  •  تالف: $invCount",
-                        color = MonoColors.WhiteSecondary,
-                        fontSize = 12.sp
+                    GlassContainer(padding = 10.dp, modifier = Modifier.fillMaxWidth()) {
+                        Text(
+                            "نشط: $activeCount  •  استراحة: $cdCount  •  نفد يومياً: $exhCount  •  تالف: $invCount",
+                            color = MonoColors.WhiteSecondary,
+                            fontSize = 12.sp
+                        )
+                    }
+
+                    Spacer(Modifier.height(10.dp))
+
+                    OutlinedTextField(
+                        value = bulkKeysInput,
+                        onValueChange = { bulkKeysInput = it },
+                        label = { Text("ألصق مفتاحاً أو أكثر من 100 مفتاح دفعة واحدة") },
+                        placeholder = { Text("AIzaSy...\nAIzaSy...\n...") },
+                        minLines = 3,
+                        maxLines = 5,
+                        colors = monoFieldColors(),
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.fillMaxWidth()
                     )
-                }
 
-                Spacer(Modifier.height(10.dp))
+                    Spacer(Modifier.height(8.dp))
 
-                OutlinedTextField(
-                    value = bulkKeysInput,
-                    onValueChange = { bulkKeysInput = it },
-                    label = { Text("ألصق مفتاحاً أو أكثر من 100 مفتاح دفعة واحدة") },
-                    placeholder = { Text("AIzaSy...\nAIzaSy...\n...") },
-                    minLines = 3,
-                    maxLines = 5,
-                    colors = monoFieldColors(),
-                    shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier.fillMaxWidth()
-                )
-
-                Spacer(Modifier.height(8.dp))
-
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                    GlassPrimaryButton(
-                        onClick = {
-                            viewModel.importBulkKeys(bulkKeysInput)
-                            bulkKeysInput = ""
-                        },
-                        enabled = bulkKeysInput.isNotBlank(),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Text("حفظ المفاتيح", fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                    }
-                    GlassSecondaryButton(
-                        onClick = { keyFilePicker.launch(arrayOf("text/plain", "*/*")) }
-                    ) {
-                        Icon(Icons.Default.UploadFile, null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("ملف .txt", fontSize = 12.sp)
-                    }
-                }
-
-                Spacer(Modifier.height(8.dp))
-
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                    GlassSecondaryButton(
-                        onClick = { viewModel.testAllKeys() },
-                        enabled = !isTesting && apiKeys.isNotEmpty(),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        if (isTesting) {
-                            CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp, color = MonoColors.PureWhite)
-                        } else {
-                            Text("فحص الكل", fontSize = 11.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        GlassPrimaryButton(
+                            onClick = {
+                                viewModel.importBulkKeys(bulkKeysInput)
+                                bulkKeysInput = ""
+                            },
+                            enabled = bulkKeysInput.isNotBlank(),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("حفظ المفاتيح", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        }
+                        GlassSecondaryButton(
+                            onClick = { keyFilePicker.launch(arrayOf("text/plain", "*/*")) }
+                        ) {
+                            Icon(Icons.Default.UploadFile, null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("ملف .txt", fontSize = 12.sp)
                         }
                     }
-                    GlassSecondaryButton(
-                        onClick = { viewModel.resetKeyCooldowns() },
-                        enabled = apiKeys.isNotEmpty(),
+
+                    Spacer(Modifier.height(8.dp))
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                        GlassSecondaryButton(
+                            onClick = { viewModel.testAllKeys() },
+                            enabled = !isTesting && apiKeys.isNotEmpty(),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            if (isTesting) {
+                                CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp, color = MonoColors.PureWhite)
+                            } else {
+                                Text("فحص الكل", fontSize = 11.sp)
+                            }
+                        }
+                        GlassSecondaryButton(
+                            onClick = { viewModel.resetKeyCooldowns() },
+                            enabled = apiKeys.isNotEmpty(),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("تصفير الاستراحة", fontSize = 11.sp)
+                        }
+                        GlassSecondaryButton(
+                            onClick = { viewModel.deleteInvalidKeys() },
+                            enabled = invCount > 0,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("حذف التالف", fontSize = 11.sp)
+                        }
+                    }
+
+                    Spacer(Modifier.height(10.dp))
+
+                    LazyColumn(
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier.weight(1f)
                     ) {
-                        Text("تصفير الاستراحة", fontSize = 11.sp)
-                    }
-                    GlassSecondaryButton(
-                        onClick = { viewModel.deleteInvalidKeys() },
-                        enabled = invCount > 0,
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Text("حذف التالف", fontSize = 11.sp)
-                    }
-                }
-
-                Spacer(Modifier.height(10.dp))
-
-                LazyColumn(
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    items(apiKeys, key = { it.id }) { key ->
-                        GlassContainer(padding = 10.dp, modifier = Modifier.fillMaxWidth()) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(key.label, color = MonoColors.PureWhite, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                                    val statusAr = when (key.status) {
-                                        KeyStatus.ACTIVE.name -> "نشط ومتاح"
-                                        KeyStatus.COOLDOWN_RPM.name -> "استراحة مؤقتة (تحويل تلقائي)"
-                                        KeyStatus.EXHAUSTED_RPD.name -> "نفدت الحصة اليومية"
-                                        else -> "تالف / غير صالح"
+                        items(apiKeys, key = { it.id }) { key ->
+                            GlassContainer(padding = 10.dp, modifier = Modifier.fillMaxWidth()) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(key.label, color = MonoColors.PureWhite, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                        val statusAr = when (key.status) {
+                                            KeyStatus.ACTIVE.name -> "نشط ومتاح"
+                                            KeyStatus.COOLDOWN_RPM.name -> "استراحة مؤقتة (تحويل تلقائي)"
+                                            KeyStatus.EXHAUSTED_RPD.name -> "نفدت الحصة اليومية"
+                                            else -> "تالف / غير صالح"
+                                        }
+                                        Text(
+                                            "$statusAr • نجاح: ${key.successCount} • فشل: ${key.failCount}",
+                                            color = MonoColors.WhiteSecondary,
+                                            fontSize = 11.sp
+                                        )
+                                        if (!key.lastError.isNullOrBlank()) {
+                                            Text(key.lastError, color = MonoColors.WhiteMuted, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        }
                                     }
-                                    Text(
-                                        "$statusAr • نجاح: ${key.successCount} • فشل: ${key.failCount}",
-                                        color = MonoColors.WhiteSecondary,
-                                        fontSize = 11.sp
-                                    )
-                                    if (!key.lastError.isNullOrBlank()) {
-                                        Text(key.lastError, color = MonoColors.WhiteMuted, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    IconButton(onClick = { viewModel.deleteKey(key.id) }) {
+                                        Icon(Icons.Default.Delete, "حذف", tint = MonoColors.WhiteSecondary, modifier = Modifier.size(18.dp))
                                     }
-                                }
-                                IconButton(onClick = { viewModel.deleteKey(key.id) }) {
-                                    Icon(Icons.Default.Delete, "حذف", tint = MonoColors.WhiteSecondary, modifier = Modifier.size(18.dp))
                                 }
                             }
                         }
                     }
                 }
-            } else {
-                GlassPrimaryButton(
-                    onClick = { viewModel.fetchAvailableModels() },
-                    enabled = !isFetching,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    if (isFetching) {
-                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = MonoColors.PureBlack)
-                        Spacer(Modifier.width(8.dp))
-                        Text("جاري الاتصال بـ Gemini واستجلاب النماذج...", fontWeight = FontWeight.Bold)
-                    } else {
-                        Icon(Icons.Default.CloudDownload, null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text("استجلاب النماذج المتوفرة من Gemini", fontWeight = FontWeight.Bold)
+
+                1 -> {
+                    GlassPrimaryButton(
+                        onClick = { viewModel.fetchAvailableModels() },
+                        enabled = !isFetching,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        if (isFetching) {
+                            CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = MonoColors.PureBlack)
+                            Spacer(Modifier.width(8.dp))
+                            Text("جاري الاتصال بـ Gemini واستجلاب النماذج...", fontWeight = FontWeight.Bold)
+                        } else {
+                            Icon(Icons.Default.CloudDownload, null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("استجلاب النماذج المتوفرة من Gemini", fontWeight = FontWeight.Bold)
+                        }
                     }
-                }
 
-                Spacer(Modifier.height(8.dp))
+                    Spacer(Modifier.height(8.dp))
 
-                OutlinedTextField(
-                    value = modelSearch,
-                    onValueChange = { modelSearch = it },
-                    label = { Text("ابحث عن نموذج بالاسم...") },
-                    leadingIcon = { Icon(Icons.Default.Search, null, tint = MonoColors.WhiteSecondary) },
-                    singleLine = true,
-                    colors = monoFieldColors(),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth()
-                )
+                    OutlinedTextField(
+                        value = modelSearch,
+                        onValueChange = { modelSearch = it },
+                        label = { Text("ابحث عن نموذج بالاسم...") },
+                        leadingIcon = { Icon(Icons.Default.Search, null, tint = MonoColors.WhiteSecondary) },
+                        singleLine = true,
+                        colors = monoFieldColors(),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
 
-                Spacer(Modifier.height(10.dp))
+                    Spacer(Modifier.height(10.dp))
 
-                val filteredModels = remember(models, modelSearch) {
-                    if (modelSearch.isBlank()) models
-                    else models.filter {
-                        it.modelId.contains(modelSearch, ignoreCase = true) ||
-                            it.displayName.contains(modelSearch, ignoreCase = true)
+                    val filteredModels = remember(models, modelSearch) {
+                        if (modelSearch.isBlank()) models
+                        else models.filter {
+                            it.modelId.contains(modelSearch, ignoreCase = true) ||
+                                it.displayName.contains(modelSearch, ignoreCase = true)
+                        }
                     }
-                }
 
-                LazyColumn(
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    items(filteredModels, key = { it.modelId }) { m ->
-                        val spec = ModelCapabilityResolver.resolveThinkingSpec(m)
-                        GlassContainer(padding = 12.dp, modifier = Modifier.fillMaxWidth()) {
-                            Column {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(m.displayName, color = MonoColors.PureWhite, fontWeight = FontWeight.Bold, fontSize = 14.sp, modifier = Modifier.weight(1f))
-                                    if (spec.type != ThinkingSupportType.NONE) {
-                                        Surface(
-                                            color = MonoColors.PureWhite,
-                                            shape = RoundedCornerShape(8.dp)
-                                        ) {
-                                            Text(
-                                                text = if (spec.type == ThinkingSupportType.LEVEL) "مستويات تفكير" else "ميزانية تفكير",
-                                                color = MonoColors.PureBlack,
-                                                fontSize = 10.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                            )
+                    LazyColumn(
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        items(filteredModels, key = { it.modelId }) { m ->
+                            val spec = ModelCapabilityResolver.resolveThinkingSpec(m)
+                            GlassContainer(padding = 12.dp, modifier = Modifier.fillMaxWidth()) {
+                                Column {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text(m.displayName, color = MonoColors.PureWhite, fontWeight = FontWeight.Bold, fontSize = 14.sp, modifier = Modifier.weight(1f))
+                                        if (spec.type != ThinkingSupportType.NONE) {
+                                            Surface(
+                                                color = MonoColors.PureWhite,
+                                                shape = RoundedCornerShape(8.dp)
+                                            ) {
+                                                Text(
+                                                    text = if (spec.type == ThinkingSupportType.LEVEL) "مستويات تفكير" else "ميزانية تفكير",
+                                                    color = MonoColors.PureBlack,
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                )
+                                            }
                                         }
                                     }
+                                    Text(m.modelId, color = MonoColors.WhiteSecondary, fontSize = 11.sp)
+                                    Spacer(Modifier.height(4.dp))
+                                    Text(
+                                        "السياق: ${m.inputTokenLimit} • الإخراج: ${m.outputTokenLimit}",
+                                        color = MonoColors.WhiteMuted,
+                                        fontSize = 11.sp
+                                    )
                                 }
-                                Text(m.modelId, color = MonoColors.WhiteSecondary, fontSize = 11.sp)
-                                Spacer(Modifier.height(4.dp))
+                            }
+                        }
+                    }
+                }
+
+                else -> {
+                    Column(
+                        modifier = Modifier.verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        GlassContainer(brightVariant = true, padding = 14.dp, modifier = Modifier.fillMaxWidth()) {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(Icons.Default.Speed, null, tint = MonoColors.PureWhite, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("مسرّع الشبكات الضعيفة المدمج (نشط تلقائياً)", color = MonoColors.PureWhite, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                }
                                 Text(
-                                    "الإدخال: ${m.inputTokenLimit} • الإخراج: ${m.outputTokenLimit}",
-                                    color = MonoColors.WhiteMuted,
+                                    "• ضغط لقطات الشاشة بتقنية WebP فائقة الخفة (~20KB) بدلاً من 300KB.\n" +
+                                        "• حذف اللقطات القديمة تلقائياً في الخطوات المتكررة.\n" +
+                                        "• تفضيل اتصال HTTP/2 + IPv4 FastDNS لمنع تأخر استجابة الشبكة.\n" +
+                                        "• بث حي SSE للردود والتفكير بدون انتظار اكتمال الإجابة.",
+                                    color = MonoColors.WhiteSecondary,
+                                    fontSize = 12.sp,
+                                    lineHeight = 18.sp
+                                )
+                            }
+                        }
+
+                        GlassContainer(padding = 14.dp, modifier = Modifier.fillMaxWidth()) {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text("وسيط تسريع اختياري (Cloudflare Worker / Edge Relay)", color = MonoColors.PureWhite, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                Text(
+                                    "إذا أنشأت وسيط Cloudflare Worker خاصاً بك لنقل البيانات بين هاتفك وجوجل بأقصى سرعة، ضع رابطه هنا (اتركه فارغاً للاتصال المباشر المسرّع):",
+                                    color = MonoColors.WhiteSecondary,
                                     fontSize = 11.sp
                                 )
+                                OutlinedTextField(
+                                    value = relayInput,
+                                    onValueChange = { relayInput = it },
+                                    label = { Text("https://my-gemini-relay.workers.dev") },
+                                    singleLine = true,
+                                    colors = monoFieldColors(),
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    GlassPrimaryButton(
+                                        onClick = { viewModel.saveCustomRelayUrl(relayInput) },
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text("حفظ الوسيط", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                    GlassSecondaryButton(
+                                        onClick = {
+                                            relayInput = ""
+                                            viewModel.saveCustomRelayUrl("")
+                                        }
+                                    ) {
+                                        Text("اتصال مباشر", fontSize = 12.sp)
+                                    }
+                                }
                             }
                         }
                     }
@@ -431,7 +516,11 @@ fun BotsManagerSheet(
                                 if (bot.description.isNotBlank()) {
                                     Text(bot.description, color = MonoColors.WhiteSecondary, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                 }
-                                Text("النموذج: ${bot.modelId}", color = MonoColors.WhiteMuted, fontSize = 11.sp)
+                                Text(
+                                    "النموذج: ${bot.modelId} • السياق: ${NumberFormat.getNumberInstance(Locale.US).format(bot.contextTokenLimit)}",
+                                    color = MonoColors.WhiteMuted,
+                                    fontSize = 11.sp
+                                )
                             }
                             IconButton(onClick = { onEditBot(bot) }) {
                                 Icon(Icons.Default.Edit, "تعديل", tint = MonoColors.PureWhite, modifier = Modifier.size(18.dp))
@@ -461,6 +550,7 @@ fun BotEditorDialog(
         thinkingBudget: Int,
         includeThoughts: Boolean,
         temperature: Float?,
+        contextTokenLimit: Int,
         webSearchEnabled: Boolean,
         phoneControlEnabled: Boolean,
         liveVisionEnabled: Boolean,
@@ -478,6 +568,7 @@ fun BotEditorDialog(
     var includeThoughts by remember { mutableStateOf(existingBot?.includeThoughts ?: true) }
     var tempEnabled by remember { mutableStateOf(existingBot?.temperature != null) }
     var tempValue by remember { mutableFloatStateOf(existingBot?.temperature ?: 1.0f) }
+    var contextTokens by remember { mutableIntStateOf(existingBot?.contextTokenLimit ?: 1_000_000) }
     var webSearch by remember { mutableStateOf(existingBot?.webSearchEnabled ?: true) }
     var phoneControl by remember { mutableStateOf(existingBot?.phoneControlEnabled ?: true) }
     var liveVision by remember { mutableStateOf(existingBot?.liveVisionEnabled ?: false) }
@@ -486,6 +577,7 @@ fun BotEditorDialog(
     val selectedModelMeta = availableModels.firstOrNull { it.modelId.equals(selectedModelId, ignoreCase = true) }
     val thinkingSpec = ModelCapabilityResolver.resolveThinkingSpec(selectedModelId, selectedModelMeta?.supportsThinking)
     val supportsSampling = ModelCapabilityResolver.supportsSamplingParams(selectedModelId)
+    val maxContextAllowed = (selectedModelMeta?.inputTokenLimit ?: 1_000_000).coerceIn(16_384, 2_000_000)
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -496,7 +588,7 @@ fun BotEditorDialog(
             padding = 16.dp,
             modifier = Modifier
                 .fillMaxWidth(0.94f)
-                .fillMaxHeight(0.88f)
+                .fillMaxHeight(0.90f)
         ) {
             Column(
                 modifier = Modifier
@@ -599,6 +691,7 @@ fun BotEditorDialog(
                     }
                 }
 
+                // قسم ذكاء النموذج الأصلي (يظهر فقط إذا دعم النموذج التفكير حقيقةً)
                 if (thinkingSpec.type == ThinkingSupportType.LEVEL && thinkingSpec.supportedLevels.isNotEmpty()) {
                     HorizontalDivider(color = MonoColors.BorderHairline)
                     Text("مستوى ذكاء النموذج (Thinking Level)", color = MonoColors.PureWhite, fontWeight = FontWeight.Bold, fontSize = 13.sp)
@@ -666,6 +759,53 @@ fun BotEditorDialog(
                     SwitchRow("إظهار ملخص التفكير الداخلي", includeThoughts) { includeThoughts = it }
                 }
 
+                // تحديد سياق النموذج حتى مليون توكن
+                HorizontalDivider(color = MonoColors.BorderHairline)
+                Text(
+                    "سياق الذاكرة المرسلة (Context Window): ${NumberFormat.getNumberInstance(Locale.US).format(contextTokens)} توكن",
+                    color = MonoColors.PureWhite,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 13.sp
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    val presets = listOf(
+                        "32K" to 32_768,
+                        "128K" to 131_072,
+                        "512K" to 524_288,
+                        "1M (أقصى سياق)" to minOf(1_000_000, maxContextAllowed)
+                    )
+                    presets.forEach { (label, value) ->
+                        val active = contextTokens == value
+                        Surface(
+                            color = if (active) MonoColors.PureWhite else MonoColors.GlassFrostSubtle,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, MonoColors.BorderSoft),
+                            modifier = Modifier.clickable { contextTokens = value }
+                        ) {
+                            Text(
+                                label,
+                                color = if (active) MonoColors.PureBlack else MonoColors.PureWhite,
+                                fontSize = 11.sp,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
+                }
+                Slider(
+                    value = contextTokens.coerceIn(8192, maxContextAllowed).toFloat(),
+                    onValueChange = { contextTokens = (it / 8192f).roundToInt().coerceAtLeast(1) * 8192 },
+                    valueRange = 8192f..maxContextAllowed.toFloat(),
+                    colors = SliderDefaults.colors(
+                        thumbColor = MonoColors.PureWhite,
+                        activeTrackColor = MonoColors.PureWhite,
+                        inactiveTrackColor = MonoColors.BorderSoft
+                    )
+                )
+
                 if (supportsSampling) {
                     SwitchRow("تخصيص درجة الإبداع (Temperature)", tempEnabled) { tempEnabled = it }
                     if (tempEnabled) {
@@ -700,6 +840,7 @@ fun BotEditorDialog(
                             thinkingBudget,
                             includeThoughts,
                             if (supportsSampling && tempEnabled) tempValue else null,
+                            contextTokens,
                             webSearch,
                             phoneControl,
                             liveVision,
@@ -735,11 +876,13 @@ private fun SwitchRow(title: String, checked: Boolean, onChanged: (Boolean) -> U
     }
 }
 
+@SuppressLint("BatteryLife")
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PermissionsSetupSheet(
     accessibilityEnabled: Boolean,
     overlayEnabled: Boolean,
+    batteryIgnored: Boolean,
     isHudRunning: Boolean,
     onToggleHud: () -> Unit,
     onRefresh: () -> Unit,
@@ -759,7 +902,7 @@ fun PermissionsSetupSheet(
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("صلاحيات التحكم والرؤية (Android 13)", fontWeight = FontWeight.Bold, fontSize = 16.sp, modifier = Modifier.weight(1f))
+                Text("صلاحيات التحكم والخلفية (Android 13)", fontWeight = FontWeight.Bold, fontSize = 16.sp, modifier = Modifier.weight(1f))
                 IconButton(onClick = onRefresh) { Icon(Icons.Default.Refresh, "تحديث", tint = MonoColors.PureWhite) }
             }
 
@@ -822,8 +965,36 @@ fun PermissionsSetupSheet(
                 }
             }
 
+            GlassContainer(padding = 12.dp, modifier = Modifier.fillMaxWidth()) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("3. العمل في الخلفية لساعات (استثناء البطارية)", color = MonoColors.PureWhite, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        Text(
+                            if (batteryIgnored) "مفعّل • لن يُغلق النظام التطبيق أثناء المهام الطويلة"
+                            else "فعّله لضمان بقاء التطبيق يعمل لساعات حتى بعد إغلاق الواجهة",
+                            color = MonoColors.WhiteSecondary,
+                            fontSize = 11.sp
+                        )
+                    }
+                    GlassPrimaryButton(
+                        onClick = {
+                            runCatching {
+                                context.startActivity(
+                                    Intent(
+                                        Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                        Uri.parse("package:${context.packageName}")
+                                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                )
+                            }
+                        }
+                    ) {
+                        Text(if (batteryIgnored) "مفعّل" else "سماح", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+
             Text(
-                "ملاحظة لهاتف Realme GT Master Edition: إذا حظر النظام تفعيل خدمة إمكانية الوصول لتطبيق خارجي، افتح معلومات التطبيق > الثلاث نقاط بالأعلى > السماح بالإعدادات المقيدة.",
+                "ملاحظة لهاتف Realme GT Master Edition: لتفعيل التحكم بالهاتف، افتح معلومات التطبيق > الثلاث نقاط بالأعلى > السماح بالإعدادات المقيدة، وفعّل التشغيل التلقائي (Auto Launch) في الخلفية.",
                 color = MonoColors.WhiteMuted,
                 fontSize = 11.sp
             )
