@@ -47,7 +47,11 @@ data class AgentUiState(
     val activeBotId: String? = null,
     val liveVisionActive: Boolean = false,
     val lastScreenSummaryTime: Long = 0L,
-    val lastUsedKeyLabel: String? = null
+    val lastUsedKeyLabel: String? = null,
+    val liveThoughtsText: String = "",
+    val liveAnswerText: String = "",
+    val liveToolLogs: List<ToolExecutionLog> = emptyList(),
+    val uploadingAttachmentIds: Map<String, String> = emptyMap()
 )
 
 class AgentEngine(
@@ -65,7 +69,7 @@ class AgentEngine(
     val state: StateFlow<AgentUiState> = _state.asStateFlow()
 
     @Volatile
-    private var latestLiveScreenJpegB64: String? = null
+    private var latestLiveScreenWebPBase64: String? = null
     @Volatile
     private var latestLiveHierarchy: String? = null
     @Volatile
@@ -89,18 +93,18 @@ class AgentEngine(
                 val service = BotAccessibilityService.instance
                 val eventTs = BotAccessibilityService.lastScreenEventMs.value
                 val now = System.currentTimeMillis()
-                if (service != null && (eventTs > lastProcessedEvent || now - latestLiveCapturedAt > 3500L)) {
+                if (service != null && (eventTs > lastProcessedEvent || now - latestLiveCapturedAt > 4000L)) {
                     lastProcessedEvent = eventTs
                     val bmp = service.captureScreenBitmap()
                     if (bmp != null) {
-                        latestLiveScreenJpegB64 = bitmapToCompactBase64(bmp)
+                        latestLiveScreenWebPBase64 = bitmapToUltraCompactWebPBase64(bmp)
                         bmp.recycle()
                     }
                     latestLiveHierarchy = service.dumpScreenHierarchyText()
                     latestLiveCapturedAt = System.currentTimeMillis()
                     _state.value = _state.value.copy(lastScreenSummaryTime = latestLiveCapturedAt)
                 }
-                delay(1800L)
+                delay(2000L)
             }
         }
     }
@@ -129,6 +133,12 @@ class AgentEngine(
                 )
             }
 
+            if (attachmentItems.isNotEmpty()) {
+                _state.value = _state.value.copy(
+                    uploadingAttachmentIds = attachmentItems.associate { it.id to "جاري التجهيز..." }
+                )
+            }
+
             val userMsg = ChatMessageEntity(
                 id = UUID.randomUUID().toString(),
                 botId = bot.id,
@@ -144,6 +154,45 @@ class AgentEngine(
                 attachCurrentScreenSnapshot = attachCurrentScreenSnapshot || bot.liveVisionEnabled,
                 speakResponse = speakResponseOverride ?: bot.voiceRepliesEnabled
             )
+        }
+    }
+
+    fun retryMessage(botId: String, message: ChatMessageEntity) {
+        currentTaskJob?.cancel()
+        currentTaskJob = scope.launch {
+            val bot = database.botDao().getById(botId) ?: return@launch
+            val messageDao = database.chatMessageDao()
+
+            if (message.role == "user") {
+                val atts = try {
+                    json.decodeFromString<List<AttachmentItem>>(message.attachmentsJson)
+                } catch (_: Exception) {
+                    emptyList()
+                }
+                if (atts.isNotEmpty()) {
+                    _state.value = _state.value.copy(
+                        uploadingAttachmentIds = atts.associate { it.id to "جاري إعادة الإرسال..." }
+                    )
+                }
+                val clonedUser = message.copy(
+                    id = UUID.randomUUID().toString(),
+                    timestampMs = System.currentTimeMillis()
+                )
+                messageDao.upsert(clonedUser)
+                executeAgentLoop(
+                    bot = bot,
+                    attachCurrentScreenSnapshot = bot.liveVisionEnabled,
+                    speakResponse = bot.voiceRepliesEnabled
+                )
+            } else {
+                // عند الضغط على إعادة المحاولة لرسالة النموذج، نحذفها ونعيد تنفيذ آخر رسالة مستخدم قبلها
+                messageDao.deleteById(message.id)
+                executeAgentLoop(
+                    bot = bot,
+                    attachCurrentScreenSnapshot = bot.liveVisionEnabled,
+                    speakResponse = bot.voiceRepliesEnabled
+                )
+            }
         }
     }
 
@@ -177,7 +226,20 @@ class AgentEngine(
         currentTaskJob = null
         voiceManager.stopListening()
         voiceManager.stopSpeaking()
-        _state.value = _state.value.copy(isRunning = false, statusText = "تم الإيقاف")
+        AgentForegroundService.stop(context)
+        _state.value = _state.value.copy(
+            isRunning = false,
+            statusText = "تم الإيقاف",
+            liveThoughtsText = "",
+            liveAnswerText = "",
+            liveToolLogs = emptyList(),
+            uploadingAttachmentIds = emptyMap()
+        )
+    }
+
+    private fun updateLiveStatus(text: String) {
+        _state.value = _state.value.copy(statusText = text)
+        AgentForegroundService.startOrUpdate(context, text)
     }
 
     private suspend fun executeAgentLoop(
@@ -189,8 +251,12 @@ class AgentEngine(
         _state.value = _state.value.copy(
             isRunning = true,
             activeBotId = bot.id,
-            statusText = "جاري تحضير السياق..."
+            statusText = "جاري تحضير السياق...",
+            liveThoughtsText = "",
+            liveAnswerText = "",
+            liveToolLogs = emptyList()
         )
+        AgentForegroundService.startOrUpdate(context, "بدأ العمل: ${bot.name}")
 
         try {
             val history = messageDao.getForBotOnce(bot.id)
@@ -200,8 +266,19 @@ class AgentEngine(
             val contentsMutable = geminiClient.convertHistoryToContents(
                 history = history,
                 currentApiKey = anyValidKey,
-                maxTurns = 34
+                contextTokenLimit = bot.contextTokenLimit,
+                onUploadProgress = { attId, statusLabel ->
+                    val currentMap = _state.value.uploadingAttachmentIds.toMutableMap()
+                    if (statusLabel == "تم") {
+                        currentMap.remove(attId)
+                    } else {
+                        currentMap[attId] = statusLabel
+                    }
+                    _state.value = _state.value.copy(uploadingAttachmentIds = currentMap)
+                }
             ).toMutableList()
+
+            _state.value = _state.value.copy(uploadingAttachmentIds = emptyMap())
 
             val accService = BotAccessibilityService.instance
             if ((attachCurrentScreenSnapshot || bot.liveVisionEnabled) && accService != null && contentsMutable.isNotEmpty()) {
@@ -209,19 +286,19 @@ class AgentEngine(
                 val screenB64: String?
                 val hierarchy: String?
 
-                if (latestLiveScreenJpegB64 != null && now - latestLiveCapturedAt < 2500L) {
-                    screenB64 = latestLiveScreenJpegB64
+                if (latestLiveScreenWebPBase64 != null && now - latestLiveCapturedAt < 2500L) {
+                    screenB64 = latestLiveScreenWebPBase64
                     hierarchy = latestLiveHierarchy
                 } else {
-                    _state.value = _state.value.copy(statusText = "يرى الشاشة لحظياً...")
+                    updateLiveStatus("يرى الشاشة لحظياً...")
                     val bmp = accService.captureScreenBitmap()
                     screenB64 = bmp?.let {
-                        val enc = bitmapToCompactBase64(it)
+                        val enc = bitmapToUltraCompactWebPBase64(it)
                         it.recycle()
                         enc
                     }
                     hierarchy = accService.dumpScreenHierarchyText()
-                    latestLiveScreenJpegB64 = screenB64
+                    latestLiveScreenWebPBase64 = screenB64
                     latestLiveHierarchy = hierarchy
                     latestLiveCapturedAt = System.currentTimeMillis()
                 }
@@ -232,14 +309,14 @@ class AgentEngine(
                     if (screenB64 != null) {
                         existingParts.add(buildJsonObject {
                             put("inlineData", buildJsonObject {
-                                put("mimeType", "image/jpeg")
+                                put("mimeType", "image/webp")
                                 put("data", screenB64)
                             })
                         })
                     }
                     if (!hierarchy.isNullOrBlank()) {
                         existingParts.add(buildJsonObject {
-                            put("text", "[حالة الشاشة اللحظية الآن]\n$hierarchy")
+                            put("text", "[الشاشة اللحظية الآن]\n$hierarchy")
                         })
                     }
                     contentsMutable[contentsMutable.lastIndex] = buildJsonObject {
@@ -258,30 +335,45 @@ class AgentEngine(
             var finalAnswerText = ""
             var lastRawParts = "[]"
 
-            val maxAgentSteps = if (bot.phoneControlEnabled) 18 else 6
+            // دعم المهام الطويلة جداً حتى 60 خطوة متسلسلة على الهاتف
+            val maxAgentSteps = if (bot.phoneControlEnabled) 60 else 12
 
             for (step in 1..maxAgentSteps) {
-                _state.value = _state.value.copy(
-                    statusText = if (step == 1) "جاري التفكير والاتصال بـ Gemini..." else "خطوة التنفيذ #$step..."
+                updateLiveStatus(
+                    if (step == 1) "جاري التفكير والبث الحي..." else "الخطوة #$step من المهمة..."
                 )
 
-                val result = geminiClient.generateTurn(
+                // تقليم اللقطات القديمة لإبقاء حجم الطلب صغيراً جداً (~25KB) على الإنترنت الضعيف
+                val prunedContents = pruneOldInlineScreenshots(contentsMutable)
+
+                val priorThoughts = accumulatedThoughts.toString()
+
+                val result = geminiClient.generateTurnStreaming(
                     bot = bot,
-                    contents = JsonArray(contentsMutable),
+                    contents = prunedContents,
                     functionDeclarations = functionDeclarations,
                     enableNativeSearch = bot.webSearchEnabled,
                     systemInstructionText = buildDynamicSystemInstruction(bot)
-                )
-
-                val turn = result.getOrElse { err ->
-                    throw err
+                ) { liveStepThoughts, liveStepAnswer ->
+                    val combinedThoughts = if (priorThoughts.isNotEmpty() && liveStepThoughts.isNotEmpty()) {
+                        "$priorThoughts\n\n$liveStepThoughts"
+                    } else {
+                        priorThoughts.ifEmpty { liveStepThoughts }
+                    }
+                    _state.value = _state.value.copy(
+                        liveThoughtsText = combinedThoughts,
+                        liveAnswerText = liveStepAnswer
+                    )
                 }
+
+                val turn = result.getOrElse { err -> throw err }
 
                 _state.value = _state.value.copy(lastUsedKeyLabel = turn.usedKeyLabel)
 
                 if (!turn.thoughtsText.isNullOrBlank()) {
                     if (accumulatedThoughts.isNotEmpty()) accumulatedThoughts.append("\n\n")
                     accumulatedThoughts.append(turn.thoughtsText)
+                    _state.value = _state.value.copy(liveThoughtsText = accumulatedThoughts.toString())
                 }
                 if (turn.groundingSources.isNotEmpty()) {
                     accumulatedSources.addAll(turn.groundingSources)
@@ -303,7 +395,8 @@ class AgentEngine(
                 var pendingVisualCaptureB64: String? = null
 
                 for (call in turn.functionCalls) {
-                    _state.value = _state.value.copy(statusText = describeToolAction(call.name))
+                    val actionDesc = describeToolAction(call.name)
+                    updateLiveStatus(actionDesc)
 
                     val execResult = executeSingleTool(
                         bot = bot,
@@ -312,13 +405,13 @@ class AgentEngine(
                         generatedAttachments = generatedAttachments
                     )
 
-                    accumulatedToolLogs.add(
-                        ToolExecutionLog(
-                            toolName = call.name,
-                            summary = execResult.summary,
-                            success = execResult.success
-                        )
+                    val logEntry = ToolExecutionLog(
+                        toolName = call.name,
+                        summary = execResult.summary,
+                        success = execResult.success
                     )
+                    accumulatedToolLogs.add(logEntry)
+                    _state.value = _state.value.copy(liveToolLogs = accumulatedToolLogs.toList())
 
                     if (execResult.freshScreenBase64 != null) {
                         pendingVisualCaptureB64 = execResult.freshScreenBase64
@@ -341,7 +434,7 @@ class AgentEngine(
                 if (pendingVisualCaptureB64 != null) {
                     responseParts.add(buildJsonObject {
                         put("inlineData", buildJsonObject {
-                            put("mimeType", "image/jpeg")
+                            put("mimeType", "image/webp")
                             put("data", pendingVisualCaptureB64)
                         })
                     })
@@ -353,7 +446,21 @@ class AgentEngine(
                 })
 
                 if (step == maxAgentSteps && finalAnswerText.isBlank()) {
-                    finalAnswerText = "تم تنفيذ سلسلة الخطوات (${accumulatedToolLogs.size} إجراء) على الهاتف."
+                    finalAnswerText = buildString {
+                        append("تم تنفيذ الحد الأقصى للخطوات (${accumulatedToolLogs.size} خطوة). ملخص ما تم تنفيذه:\n")
+                        accumulatedToolLogs.forEachIndexed { idx, l ->
+                            append("${idx + 1}. ${if (l.success) "✓" else "✕"} ${l.summary}\n")
+                        }
+                    }.trim()
+                }
+            }
+
+            val finalText = finalAnswerText.ifBlank {
+                if (accumulatedToolLogs.isNotEmpty()) {
+                    "اكتملت المهمة (${accumulatedToolLogs.size} خطوة):\n" +
+                        accumulatedToolLogs.joinToString("\n") { "• ${if (it.success) "✓" else "✕"} ${it.summary}" }
+                } else {
+                    "تم تنفيذ طلبك."
                 }
             }
 
@@ -361,7 +468,7 @@ class AgentEngine(
                 id = UUID.randomUUID().toString(),
                 botId = bot.id,
                 role = "model",
-                text = finalAnswerText.ifBlank { "تم تنفيذ طلبك." },
+                text = finalText,
                 thoughtsText = accumulatedThoughts.toString().trim().takeIf { it.isNotEmpty() },
                 attachmentsJson = json.encodeToString(generatedAttachments),
                 groundingSourcesJson = json.encodeToString(accumulatedSources.distinctBy { it.uri }),
@@ -375,9 +482,26 @@ class AgentEngine(
                 voiceManager.speak(assistantMsg.text)
             }
 
-            _state.value = _state.value.copy(isRunning = false, statusText = "جاهز")
+            // إرسال إشعار فوري عند جاهزية الرد خاصة إذا كان التطبيق في الخلفية
+            AgentForegroundService.notifyTaskFinished(context, bot.name, assistantMsg.text)
+
+            _state.value = _state.value.copy(
+                isRunning = false,
+                statusText = "جاهز",
+                liveThoughtsText = "",
+                liveAnswerText = "",
+                liveToolLogs = emptyList(),
+                uploadingAttachmentIds = emptyMap()
+            )
         } catch (ce: CancellationException) {
-            _state.value = _state.value.copy(isRunning = false, statusText = "تم الإيقاف")
+            _state.value = _state.value.copy(
+                isRunning = false,
+                statusText = "تم الإيقاف",
+                liveThoughtsText = "",
+                liveAnswerText = "",
+                liveToolLogs = emptyList(),
+                uploadingAttachmentIds = emptyMap()
+            )
             throw ce
         } catch (e: Exception) {
             val cleanErr = e.message?.trim().orEmpty().ifEmpty { "خطأ غير متوقع أثناء الاتصال." }
@@ -389,8 +513,52 @@ class AgentEngine(
                 timestampMs = System.currentTimeMillis()
             )
             messageDao.upsert(errMessage)
-            _state.value = _state.value.copy(isRunning = false, statusText = "خطأ")
+            AgentForegroundService.notifyTaskFinished(context, bot.name, cleanErr)
+            _state.value = _state.value.copy(
+                isRunning = false,
+                statusText = "خطأ",
+                liveThoughtsText = "",
+                liveAnswerText = "",
+                liveToolLogs = emptyList(),
+                uploadingAttachmentIds = emptyMap()
+            )
+        } finally {
+            AgentForegroundService.stop(context)
         }
+    }
+
+    /**
+     * يحذف لقطات الشاشة القديمة من الخطوات السابقة مع الإبقاء على آخر لقطتين فقط لتسريع النقل على النت الضعيف
+     */
+    private fun pruneOldInlineScreenshots(contents: List<JsonElement>): JsonArray {
+        val keepFromIdx = (contents.size - 3).coerceAtLeast(0)
+        val result = contents.mapIndexed { idx, el ->
+            if (idx >= keepFromIdx) {
+                el
+            } else {
+                val obj = el.jsonObject
+                val role = obj["role"]?.jsonPrimitive?.content ?: "user"
+                val parts = obj["parts"]?.jsonArray
+                if (role == "user" && parts != null && parts.any { it.jsonObject["inlineData"] != null }) {
+                    val filteredParts = parts.map { part ->
+                        val pObj = part.jsonObject
+                        val inlineMime = pObj["inlineData"]?.jsonObject?.get("mimeType")?.jsonPrimitive?.content
+                        if (inlineMime == "image/webp") {
+                            buildJsonObject { put("text", "[لقطة شاشة سابقة تم تحليلها]") }
+                        } else {
+                            part
+                        }
+                    }
+                    buildJsonObject {
+                        put("role", role)
+                        put("parts", JsonArray(filteredParts))
+                    }
+                } else {
+                    el
+                }
+            }
+        }
+        return JsonArray(result)
     }
 
     private data class ToolExecOutput(
@@ -410,22 +578,15 @@ class AgentEngine(
 
         return when (name) {
             "capture_and_see_screen" -> {
-                if (acc == null) {
-                    return ToolExecOutput(false, "خدمة التحكم بالشاشة غير مفعلة", "يرجى من المستخدم تفعيل خدمة إمكانية الوصول Monolith BOT أولاً.")
-                }
+                if (acc == null) return noAccessibilityError()
                 val bmp = acc.captureScreenBitmap()
                 val b64 = bmp?.let {
-                    val enc = bitmapToCompactBase64(it)
+                    val enc = bitmapToUltraCompactWebPBase64(it)
                     it.recycle()
                     enc
                 }
                 val tree = acc.dumpScreenHierarchyText()
-                ToolExecOutput(
-                    success = true,
-                    summary = "رؤية الشاشة الحالية",
-                    outputForModel = tree,
-                    freshScreenBase64 = b64
-                )
+                ToolExecOutput(true, "رؤية الشاشة الحالية", tree, b64)
             }
 
             "tap_coordinates" -> {
@@ -433,9 +594,24 @@ class AgentEngine(
                 val x = args["x"]?.jsonPrimitive?.floatOrNull ?: 0f
                 val y = args["y"]?.jsonPrimitive?.floatOrNull ?: 0f
                 val ok = acc.tap(x, y)
-                delay(550L)
+                delay(240L)
                 val (b64, tree) = grabAfterAction(acc)
                 ToolExecOutput(ok, "نقر على (${x.toInt()}, ${y.toInt()})", "نتيجة النقر: $ok\n$tree", b64)
+            }
+
+            "tap_normalized" -> {
+                if (acc == null) return noAccessibilityError()
+                val xNorm = args["x"]?.jsonPrimitive?.floatOrNull ?: 500f
+                val yNorm = args["y"]?.jsonPrimitive?.floatOrNull ?: 500f
+                val (ok, realPt) = acc.tapNormalized(xNorm, yNorm)
+                delay(240L)
+                val (b64, tree) = grabAfterAction(acc)
+                ToolExecOutput(
+                    ok,
+                    "نقر دقيق على (${realPt.first}, ${realPt.second})",
+                    "نتيجة النقر الدقيق عند (${realPt.first}, ${realPt.second}): $ok\n$tree",
+                    b64
+                )
             }
 
             "double_tap" -> {
@@ -443,7 +619,7 @@ class AgentEngine(
                 val x = args["x"]?.jsonPrimitive?.floatOrNull ?: 0f
                 val y = args["y"]?.jsonPrimitive?.floatOrNull ?: 0f
                 val ok = acc.doubleTap(x, y)
-                delay(500L)
+                delay(240L)
                 val (b64, tree) = grabAfterAction(acc)
                 ToolExecOutput(ok, "نقر مزدوج (${x.toInt()}, ${y.toInt()})", "النتيجة: $ok\n$tree", b64)
             }
@@ -453,7 +629,7 @@ class AgentEngine(
                 val x = args["x"]?.jsonPrimitive?.floatOrNull ?: 0f
                 val y = args["y"]?.jsonPrimitive?.floatOrNull ?: 0f
                 val ok = acc.longPress(x, y)
-                delay(500L)
+                delay(240L)
                 val (b64, tree) = grabAfterAction(acc)
                 ToolExecOutput(ok, "ضغط مطول (${x.toInt()}, ${y.toInt()})", "النتيجة: $ok\n$tree", b64)
             }
@@ -464,9 +640,9 @@ class AgentEngine(
                 val sy = args["start_y"]?.jsonPrimitive?.floatOrNull ?: 1600f
                 val ex = args["end_x"]?.jsonPrimitive?.floatOrNull ?: 540f
                 val ey = args["end_y"]?.jsonPrimitive?.floatOrNull ?: 600f
-                val dur = args["duration_ms"]?.jsonPrimitive?.intOrNull?.toLong() ?: 400L
+                val dur = args["duration_ms"]?.jsonPrimitive?.intOrNull?.toLong() ?: 340L
                 val ok = acc.swipe(sx, sy, ex, ey, dur)
-                delay(450L)
+                delay(220L)
                 val (b64, tree) = grabAfterAction(acc)
                 ToolExecOutput(ok, "سحب الشاشة", "نتيجة السحب: $ok\n$tree", b64)
             }
@@ -475,7 +651,7 @@ class AgentEngine(
                 if (acc == null) return noAccessibilityError()
                 val text = args["text"]?.jsonPrimitive?.content.orEmpty()
                 val resMsg = acc.clickByText(text)
-                delay(550L)
+                delay(240L)
                 val (b64, tree) = grabAfterAction(acc)
                 ToolExecOutput(resMsg.contains("نجاح") || resMsg.contains("الإحداثيات"), "نقر على: $text", "$resMsg\n$tree", b64)
             }
@@ -486,7 +662,7 @@ class AgentEngine(
                 val replace = args["replace_existing"]?.jsonPrimitive?.booleanOrNull ?: true
                 val submit = args["submit_enter"]?.jsonPrimitive?.booleanOrNull ?: false
                 val resMsg = acc.inputText(text, replace, submit)
-                delay(450L)
+                delay(220L)
                 val (b64, tree) = grabAfterAction(acc)
                 ToolExecOutput(resMsg.contains("بنجاح"), "كتابة نص", "$resMsg\n$tree", b64)
             }
@@ -495,7 +671,7 @@ class AgentEngine(
                 if (acc == null) return noAccessibilityError()
                 val dir = args["direction"]?.jsonPrimitive?.content ?: "down"
                 val ok = acc.scrollDirection(dir)
-                delay(450L)
+                delay(220L)
                 val (b64, tree) = grabAfterAction(acc)
                 ToolExecOutput(ok, "تمرير للـ $dir", "النتيجة: $ok\n$tree", b64)
             }
@@ -504,7 +680,7 @@ class AgentEngine(
                 if (acc == null) return noAccessibilityError()
                 val appName = args["app_name"]?.jsonPrimitive?.content.orEmpty()
                 val resMsg = acc.openAppByName(appName)
-                delay(1200L)
+                delay(680L)
                 val (b64, tree) = grabAfterAction(acc)
                 ToolExecOutput(!resMsg.startsWith("لم أجد"), "فتح تطبيق: $appName", "$resMsg\n$tree", b64)
             }
@@ -525,13 +701,13 @@ class AgentEngine(
                 if (acc == null) return noAccessibilityError()
                 val action = args["action"]?.jsonPrimitive?.content.orEmpty()
                 val ok = acc.executeGlobalActionName(action)
-                delay(550L)
+                delay(240L)
                 val (b64, tree) = grabAfterAction(acc)
                 ToolExecOutput(ok, "أمر النظام: $action", "النتيجة: $ok\n$tree", b64)
             }
 
             "wait_seconds" -> {
-                val sec = (args["seconds"]?.jsonPrimitive?.intOrNull ?: 2).coerceIn(1, 12)
+                val sec = (args["seconds"]?.jsonPrimitive?.intOrNull ?: 2).coerceIn(1, 15)
                 delay(sec * 1000L)
                 val (b64, tree) = if (acc != null) grabAfterAction(acc) else null to ""
                 ToolExecOutput(true, "انتظار $sec ثانية", tree.ifEmpty { "انتهى الانتظار" }, b64)
@@ -655,12 +831,12 @@ class AgentEngine(
     private suspend fun grabAfterAction(acc: BotAccessibilityService): Pair<String?, String> {
         val bmp = acc.captureScreenBitmap()
         val b64 = bmp?.let {
-            val enc = bitmapToCompactBase64(it)
+            val enc = bitmapToUltraCompactWebPBase64(it)
             it.recycle()
             enc
         }
         val tree = acc.dumpScreenHierarchyText()
-        latestLiveScreenJpegB64 = b64
+        latestLiveScreenWebPBase64 = b64
         latestLiveHierarchy = tree
         latestLiveCapturedAt = System.currentTimeMillis()
         return b64 to tree
@@ -670,12 +846,15 @@ class AgentEngine(
         return ToolExecOutput(
             success = false,
             summary = "خدمة إمكانية الوصول غير مفعلة",
-            outputForModel = "لا يمكن تنفيذ الإجراء لأن المستخدم لم يفعّل خدمة إمكانية الوصول (Monolith BOT) من إعدادات أندرويد بعد. اطلب منه تفعيلها بلطف."
+            outputForModel = "لا يمكن تنفيذ الإجراء لأن المستخدم لم يفعّل خدمة إمكانية الوصول (Monolith BOT) من إعدادات أندرويد بعد."
         )
     }
 
-    private fun bitmapToCompactBase64(bitmap: Bitmap): String {
-        val maxDim = 1080
+    /**
+     * ضغط لقطات الشاشة إلى WebP فائق الخفة (~15-25 KB) بوضوح ممتاز للنماذج وسرعة عالية للإنترنت الضعيف
+     */
+    private fun bitmapToUltraCompactWebPBase64(bitmap: Bitmap): String {
+        val maxDim = 640
         val w = bitmap.width
         val h = bitmap.height
         val scaled = if (w > maxDim || h > maxDim) {
@@ -685,7 +864,7 @@ class AgentEngine(
             bitmap
         }
         val out = ByteArrayOutputStream()
-        scaled.compress(Bitmap.CompressFormat.JPEG, 78, out)
+        scaled.compress(Bitmap.CompressFormat.WEBP_LOSSY, 48, out)
         if (scaled !== bitmap) scaled.recycle()
         return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
     }
@@ -695,20 +874,19 @@ class AgentEngine(
         val dm = context.resources.displayMetrics
         return buildString {
             append(bot.systemPrompt.trim())
-            append("\n\n[معلومات البيئة الحالية]")
-            append("\n• الجهاز: Realme GT Master Edition • Android 13 (أبعاد الشاشة: ${dm.widthPixels}x${dm.heightPixels})")
-            append("\n• خدمة التحكم بالشاشة والنقر (Accessibility): ${if (accActive) "مفعّلة ونشطة الآن" else "غير مفعّلة حالياً"}")
-            append("\n• يمكنك استخدام أدوات إرسال الملفات والصور (`create_and_send_file`, `generate_and_send_image`, `download_and_send_file`) لإرسال ملفات وصور حقيقية للمستخدم.")
-            if (bot.phoneControlEnabled && accActive) {
-                append("\n• عند تنفيذ مهام على الهاتف: استخدم الأدوات مباشرة ولا تقل للمستخدم افعل كذا بنفسك إذا كان بإمكانك فعله فوراً عبر النقر والكتابة وفتح التطبيقات.")
-            }
+            append("\n\n[بيئة التشغيل الدقيقة]")
+            append("\n• الجهاز: Realme GT Master Edition • Android 13 | دقة الشاشة الأصلية: ${dm.widthPixels}x${dm.heightPixels}")
+            append("\n• ملاحظة مهمة للإحداثيات: لقطة الشاشة المرفقة مضغوطة للسرعة؛ لذلك عند النقر استخدم `click_by_text` أو إحداثيات الشاشة الأصلية من `center=(x,y)` عبر `tap_coordinates`، أو استخدم `tap_normalized(x, y)` بمقياس نسبي 0..1000 من الصورة المرئية.")
+            append("\n• خدمة التحكم بالشاشة: ${if (accActive) "مفعّلة ونشطة الآن" else "غير مفعّلة حالياً"}")
+            append("\n• عند كتابة أكواد برمجية أو HTML، ضعها دائماً داخل كتل كود ```lang ... ``` مفصولة عن النص العربي؛ وإذا طلب المستخدم صفحة HTML يمكنك وضعها في ```html أو إرسالها كملف أيضاً.")
+            append("\n• بعد إتمام أي مهمة على الهاتف، اذكر للمستخدم تقريراً واضحاً يشرح ما حدث بالضبط وكل الخطوات التي نفذتها والنتيجة النهائية.")
         }
     }
 
     private fun describeToolAction(name: String): String {
         return when (name) {
             "capture_and_see_screen" -> "يلتقط ويرى الشاشة لحظياً..."
-            "tap_coordinates", "double_tap", "long_press" -> "ينقر على الشاشة..."
+            "tap_coordinates", "tap_normalized", "double_tap", "long_press" -> "ينقر على الشاشة..."
             "swipe_screen", "scroll_screen" -> "يمرر الشاشة..."
             "click_by_text" -> "ينقر على العنصر المطلوب..."
             "input_text" -> "يكتب النص على الهاتف..."
@@ -730,25 +908,31 @@ class AgentEngine(
             list += toolSchema("capture_and_see_screen", "يلتقط لقطة شاشة لحظية ويقرأ عناصر الواجهة الحالية على الهاتف.")
             list += toolSchema(
                 "tap_coordinates",
-                "ينقر بإصبع افتراضي على إحداثيات (x, y) بالبكسل على الشاشة.",
+                "ينقر بإحداثيات الشاشة الأصلية الحقيقية (x, y) بالبكسل كما تظهر في center=(x,y).",
+                props = mapOf("x" to "NUMBER", "y" to "NUMBER"),
+                required = listOf("x", "y")
+            )
+            list += toolSchema(
+                "tap_normalized",
+                "ينقر بإحداثيات نسبية من 0 إلى 1000 نسبةً لأبعاد الصورة المرئية (0=أعلى/يسار، 1000=أسفل/يمين) ويتم تحويلها تلقائياً لدقة الشاشة الأصلية.",
                 props = mapOf("x" to "NUMBER", "y" to "NUMBER"),
                 required = listOf("x", "y")
             )
             list += toolSchema(
                 "double_tap",
-                "نقر مزدوج على إحداثيات (x, y).",
+                "نقر مزدوج على إحداثيات (x, y) بالشاشة الأصلية.",
                 props = mapOf("x" to "NUMBER", "y" to "NUMBER"),
                 required = listOf("x", "y")
             )
             list += toolSchema(
                 "long_press",
-                "ضغط مطول على إحداثيات (x, y).",
+                "ضغط مطول على إحداثيات (x, y) بالشاشة الأصلية.",
                 props = mapOf("x" to "NUMBER", "y" to "NUMBER"),
                 required = listOf("x", "y")
             )
             list += toolSchema(
                 "swipe_screen",
-                "سحب أو تمرير من نقطة إلى أخرى على الشاشة.",
+                "سحب أو تمرير من نقطة إلى أخرى على الشاشة الأصلية.",
                 props = mapOf(
                     "start_x" to "NUMBER",
                     "start_y" to "NUMBER",
