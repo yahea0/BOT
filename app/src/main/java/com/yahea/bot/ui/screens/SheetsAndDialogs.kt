@@ -68,6 +68,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -87,6 +88,7 @@ import com.yahea.bot.ui.theme.GlassPrimaryButton
 import com.yahea.bot.ui.theme.GlassSecondaryButton
 import com.yahea.bot.ui.theme.MonoColors
 import java.io.File
+import java.util.Locale
 import kotlin.math.roundToInt
 
 @Composable
@@ -112,7 +114,7 @@ fun KeysAndModelsSheet(
     val isTesting by viewModel.isTestingKeys.collectAsState()
 
     var bulkKeysInput by remember { mutableStateOf("") }
-    var selectedTab by remember { mutableIntStateOf(0) } // 0 = المفاتيح، 1 = النماذج المتوفرة
+    var selectedTab by remember { mutableIntStateOf(0) }
 
     val keyFilePicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -138,7 +140,6 @@ fun KeysAndModelsSheet(
                 IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, null, tint = MonoColors.PureWhite) }
             }
 
-            // التبويبات الزجاجية
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 GlassContainer(
                     brightVariant = selectedTab == 0,
@@ -147,11 +148,12 @@ fun KeysAndModelsSheet(
                     modifier = Modifier.weight(1f)
                 ) {
                     Text(
-                        "المفاتيح (${apiKeys.size})",
+                        text = "المفاتيح (${apiKeys.size})",
                         color = MonoColors.PureWhite,
                         fontWeight = FontWeight.Bold,
                         fontSize = 13.sp,
-                        modifier = Modifier.align(Alignment.Center)
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth()
                     )
                 }
                 GlassContainer(
@@ -161,11 +163,12 @@ fun KeysAndModelsSheet(
                     modifier = Modifier.weight(1f)
                 ) {
                     Text(
-                        "النماذج (${models.size})",
+                        text = "النماذج (${models.size})",
                         color = MonoColors.PureWhite,
                         fontWeight = FontWeight.Bold,
                         fontSize = 13.sp,
-                        modifier = Modifier.align(Alignment.Center)
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth()
                     )
                 }
             }
@@ -286,7 +289,6 @@ fun KeysAndModelsSheet(
                     }
                 }
             } else {
-                // تبويب استجلاب النماذج المتوفرة
                 GlassPrimaryButton(
                     onClick = { viewModel.fetchAvailableModels() },
                     enabled = !isFetching,
@@ -351,7 +353,6 @@ fun KeysAndModelsSheet(
 fun BotsManagerSheet(
     bots: List<BotEntity>,
     activeBotId: String?,
-    models: List<GeminiModelEntity>,
     onSelectBot: (String) -> Unit,
     onCreateNew: () -> Unit,
     onEditBot: (BotEntity) -> Unit,
@@ -558,7 +559,6 @@ fun BotEditorDialog(
                     }
                 }
 
-                // قسم ذكاء النموذج الأصلي — يظهر فقط إذا كان النموذج المختار يدعم التفكير حقيقةً
                 if (thinkingSpec.type == ThinkingSupportType.LEVEL && thinkingSpec.supportedLevels.isNotEmpty()) {
                     HorizontalDivider(color = MonoColors.BorderHairline)
                     Text("مستوى ذكاء النموذج (Thinking Level)", color = MonoColors.PureWhite, fontWeight = FontWeight.Bold, fontSize = 13.sp)
@@ -629,7 +629,7 @@ fun BotEditorDialog(
                 if (supportsSampling) {
                     SwitchRow("تخصيص درجة الإبداع (Temperature)", tempEnabled) { tempEnabled = it }
                     if (tempEnabled) {
-                        Text("Temperature: ${String.format("%.2f", tempValue)}", color = MonoColors.WhiteSecondary, fontSize = 12.sp)
+                        Text("Temperature: ${String.format(Locale.US, "%.2f", tempValue)}", color = MonoColors.WhiteSecondary, fontSize = 12.sp)
                         Slider(
                             value = tempValue,
                             onValueChange = { tempValue = it },
