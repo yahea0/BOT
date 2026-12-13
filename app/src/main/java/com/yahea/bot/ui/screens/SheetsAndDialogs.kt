@@ -37,6 +37,7 @@ import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -68,7 +69,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -88,7 +88,6 @@ import com.yahea.bot.ui.theme.GlassPrimaryButton
 import com.yahea.bot.ui.theme.GlassSecondaryButton
 import com.yahea.bot.ui.theme.MonoColors
 import java.io.File
-import java.util.Locale
 import kotlin.math.roundToInt
 
 @Composable
@@ -114,6 +113,7 @@ fun KeysAndModelsSheet(
     val isTesting by viewModel.isTestingKeys.collectAsState()
 
     var bulkKeysInput by remember { mutableStateOf("") }
+    var modelSearch by remember { mutableStateOf("") }
     var selectedTab by remember { mutableIntStateOf(0) }
 
     val keyFilePicker = rememberLauncherForActivityResult(
@@ -148,12 +148,11 @@ fun KeysAndModelsSheet(
                     modifier = Modifier.weight(1f)
                 ) {
                     Text(
-                        text = "المفاتيح (${apiKeys.size})",
+                        "المفاتيح (${apiKeys.size})",
                         color = MonoColors.PureWhite,
                         fontWeight = FontWeight.Bold,
                         fontSize = 13.sp,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier.align(Alignment.Center)
                     )
                 }
                 GlassContainer(
@@ -163,12 +162,11 @@ fun KeysAndModelsSheet(
                     modifier = Modifier.weight(1f)
                 ) {
                     Text(
-                        text = "النماذج (${models.size})",
+                        "النماذج (${models.size})",
                         color = MonoColors.PureWhite,
                         fontWeight = FontWeight.Bold,
                         fontSize = 13.sp,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier.align(Alignment.Center)
                     )
                 }
             }
@@ -305,13 +303,34 @@ fun KeysAndModelsSheet(
                     }
                 }
 
+                Spacer(Modifier.height(8.dp))
+
+                OutlinedTextField(
+                    value = modelSearch,
+                    onValueChange = { modelSearch = it },
+                    label = { Text("ابحث عن نموذج بالاسم...") },
+                    leadingIcon = { Icon(Icons.Default.Search, null, tint = MonoColors.WhiteSecondary) },
+                    singleLine = true,
+                    colors = monoFieldColors(),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+
                 Spacer(Modifier.height(10.dp))
+
+                val filteredModels = remember(models, modelSearch) {
+                    if (modelSearch.isBlank()) models
+                    else models.filter {
+                        it.modelId.contains(modelSearch, ignoreCase = true) ||
+                            it.displayName.contains(modelSearch, ignoreCase = true)
+                    }
+                }
 
                 LazyColumn(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.weight(1f)
                 ) {
-                    items(models, key = { it.modelId }) { m ->
+                    items(filteredModels, key = { it.modelId }) { m ->
                         val spec = ModelCapabilityResolver.resolveThinkingSpec(m)
                         GlassContainer(padding = 12.dp, modifier = Modifier.fillMaxWidth()) {
                             Column {
@@ -353,6 +372,7 @@ fun KeysAndModelsSheet(
 fun BotsManagerSheet(
     bots: List<BotEntity>,
     activeBotId: String?,
+    models: List<GeminiModelEntity>,
     onSelectBot: (String) -> Unit,
     onCreateNew: () -> Unit,
     onEditBot: (BotEntity) -> Unit,
@@ -451,6 +471,7 @@ fun BotEditorDialog(
     var description by remember { mutableStateOf(existingBot?.description ?: "") }
     var systemPrompt by remember { mutableStateOf(existingBot?.systemPrompt ?: "") }
     var selectedModelId by remember { mutableStateOf(existingBot?.modelId ?: (availableModels.firstOrNull()?.modelId ?: "gemini-3.8-flash")) }
+    var modelFilter by remember { mutableStateOf("") }
     var thinkingLevel by remember { mutableStateOf(ThinkingLevelOption.fromApi(existingBot?.thinkingLevel)) }
     var thinkingBudget by remember { mutableIntStateOf(existingBot?.thinkingBudget ?: -1) }
     var includeThoughts by remember { mutableStateOf(existingBot?.includeThoughts ?: true) }
@@ -527,7 +548,7 @@ fun BotEditorDialog(
                 OutlinedTextField(
                     value = selectedModelId,
                     onValueChange = { selectedModelId = it },
-                    label = { Text("معرّف النموذج من Gemini") },
+                    label = { Text("معرّف النموذج المختار من Gemini") },
                     singleLine = true,
                     colors = monoFieldColors(),
                     shape = RoundedCornerShape(14.dp),
@@ -535,12 +556,30 @@ fun BotEditorDialog(
                 )
 
                 if (availableModels.isNotEmpty()) {
-                    Text("النماذج المستجلبة (اضغط للاختيار):", color = MonoColors.WhiteSecondary, fontSize = 12.sp)
+                    OutlinedTextField(
+                        value = modelFilter,
+                        onValueChange = { modelFilter = it },
+                        label = { Text("تصفية النماذج المستجلبة (${availableModels.size})") },
+                        leadingIcon = { Icon(Icons.Default.Search, null, tint = MonoColors.WhiteSecondary) },
+                        singleLine = true,
+                        colors = monoFieldColors(),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    val filtered = remember(availableModels, modelFilter) {
+                        if (modelFilter.isBlank()) availableModels
+                        else availableModels.filter {
+                            it.modelId.contains(modelFilter, ignoreCase = true) ||
+                                it.displayName.contains(modelFilter, ignoreCase = true)
+                        }
+                    }
+
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        availableModels.take(24).forEach { m ->
+                        filtered.forEach { m ->
                             val active = m.modelId == selectedModelId
                             Surface(
                                 color = if (active) MonoColors.PureWhite else MonoColors.GlassFrostSubtle,
@@ -559,6 +598,7 @@ fun BotEditorDialog(
                     }
                 }
 
+                // قسم ذكاء النموذج الأصلي — يظهر فقط إذا كان النموذج المختار يدعم التفكير حقيقةً
                 if (thinkingSpec.type == ThinkingSupportType.LEVEL && thinkingSpec.supportedLevels.isNotEmpty()) {
                     HorizontalDivider(color = MonoColors.BorderHairline)
                     Text("مستوى ذكاء النموذج (Thinking Level)", color = MonoColors.PureWhite, fontWeight = FontWeight.Bold, fontSize = 13.sp)
@@ -629,7 +669,7 @@ fun BotEditorDialog(
                 if (supportsSampling) {
                     SwitchRow("تخصيص درجة الإبداع (Temperature)", tempEnabled) { tempEnabled = it }
                     if (tempEnabled) {
-                        Text("Temperature: ${String.format(Locale.US, "%.2f", tempValue)}", color = MonoColors.WhiteSecondary, fontSize = 12.sp)
+                        Text("Temperature: ${String.format("%.2f", tempValue)}", color = MonoColors.WhiteSecondary, fontSize = 12.sp)
                         Slider(
                             value = tempValue,
                             onValueChange = { tempValue = it },
