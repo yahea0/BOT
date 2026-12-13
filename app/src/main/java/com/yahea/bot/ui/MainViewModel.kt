@@ -1,0 +1,393 @@
+package com.yahea.bot.ui
+
+import android.app.Application
+import android.content.ComponentName
+import android.net.Uri
+import android.provider.Settings
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.yahea.bot.BotApplication
+import com.yahea.bot.automation.AgentUiState
+import com.yahea.bot.automation.BotAccessibilityService
+import com.yahea.bot.data.ApiKeyEntity
+import com.yahea.bot.data.BotEntity
+import com.yahea.bot.data.ChatMessageEntity
+import com.yahea.bot.data.GeminiModelEntity
+import com.yahea.bot.data.ModelCapabilityResolver
+import com.yahea.bot.data.PendingAttachment
+import com.yahea.bot.data.ThinkingLevelOption
+import com.yahea.bot.data.ThinkingSupportType
+import com.yahea.bot.overlay.FloatingHudService
+import com.yahea.bot.utils.FileUtils
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import java.io.File
+import java.util.UUID
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class MainViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val container = (application as BotApplication).container
+    private val db = container.database
+
+    val bots: StateFlow<List<BotEntity>> = db.botDao().observeAll()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    private val _selectedBotId = MutableStateFlow<String?>("default-monolith-agent")
+
+    val activeBot: StateFlow<BotEntity?> = combine(bots, _selectedBotId) { botList, selId ->
+        botList.firstOrNull { it.id == selId } ?: botList.firstOrNull()
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
+    val messages: StateFlow<List<ChatMessageEntity>> = activeBot
+        .flatMapLatest { bot ->
+            if (bot == null) flowOf(emptyList()) else db.chatMessageDao().observeForBot(bot.id)
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val apiKeys: StateFlow<List<ApiKeyEntity>> = container.keyManager.observeKeys()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val models: StateFlow<List<GeminiModelEntity>> = db.geminiModelDao().observeAll()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val agentState: StateFlow<AgentUiState> = container.agentEngine.state
+    val isListening: StateFlow<Boolean> = container.voiceManager.isListening
+    val partialTranscript: StateFlow<String> = container.voiceManager.partialText
+    val isSpeaking: StateFlow<Boolean> = container.voiceManager.isSpeaking
+    val isHudRunning: StateFlow<Boolean> = FloatingHudService.isRunning
+
+    private val _pendingAttachments = MutableStateFlow<List<PendingAttachment>>(emptyList())
+    val pendingAttachments: StateFlow<List<PendingAttachment>> = _pendingAttachments.asStateFlow()
+
+    private val _isFetchingModels = MutableStateFlow(false)
+    val isFetchingModels: StateFlow<Boolean> = _isFetchingModels.asStateFlow()
+
+    private val _isTestingKeys = MutableStateFlow(false)
+    val isTestingKeys: StateFlow<Boolean> = _isTestingKeys.asStateFlow()
+
+    private val _accessibilityEnabled = MutableStateFlow(false)
+    val accessibilityEnabled: StateFlow<Boolean> = _accessibilityEnabled.asStateFlow()
+
+    private val _overlayEnabled = MutableStateFlow(false)
+    val overlayEnabled: StateFlow<Boolean> = _overlayEnabled.asStateFlow()
+
+    private val _toastMessage = MutableStateFlow<String?>(null)
+    val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
+
+    init {
+        refreshPermissionsState()
+        viewModelScope.launch {
+            activeBot.collect { bot ->
+                if (bot != null) {
+                    container.agentEngine.setLiveVisionEnabled(bot.liveVisionEnabled)
+                }
+            }
+        }
+    }
+
+    fun refreshPermissionsState() {
+        val ctx = getApplication<Application>()
+        _overlayEnabled.value = Settings.canDrawOverlays(ctx)
+        _accessibilityEnabled.value = BotAccessibilityService.isRunning.value || isAccessibilitySettingsEnabled()
+    }
+
+    private fun isAccessibilitySettingsEnabled(): Boolean {
+        val ctx = getApplication<Application>()
+        val expected = ComponentName(ctx, BotAccessibilityService::class.java).flattenToString()
+        val enabled = Settings.Secure.getString(
+            ctx.contentResolver,
+            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+        ).orEmpty()
+        return enabled.split(':').any { it.equals(expected, ignoreCase = true) }
+    }
+
+    fun clearToast() {
+        _toastMessage.value = null
+    }
+
+    fun showToast(msg: String) {
+        _toastMessage.value = msg
+    }
+
+    fun selectBot(botId: String) {
+        _selectedBotId.value = botId
+    }
+
+    fun saveBot(
+        existingId: String?,
+        name: String,
+        description: String,
+        systemPrompt: String,
+        modelId: String,
+        thinkingLevel: ThinkingLevelOption,
+        thinkingBudget: Int,
+        includeThoughts: Boolean,
+        temperature: Float?,
+        webSearchEnabled: Boolean,
+        phoneControlEnabled: Boolean,
+        liveVisionEnabled: Boolean,
+        voiceRepliesEnabled: Boolean
+    ) {
+        viewModelScope.launch {
+            val cleanName = name.trim().ifEmpty { "بوت جديد" }
+            val cleanModel = modelId.trim().removePrefix("models/").ifEmpty { "gemini-3.8-flash" }
+            val modelEntity = db.geminiModelDao().getById(cleanModel)
+            val spec = ModelCapabilityResolver.resolveThinkingSpec(cleanModel, modelEntity?.supportsThinking)
+
+            val botId = existingId ?: UUID.randomUUID().toString()
+            val old = existingId?.let { db.botDao().getById(it) }
+            val now = System.currentTimeMillis()
+
+            val entity = BotEntity(
+                id = botId,
+                name = cleanName,
+                description = description.trim(),
+                systemPrompt = systemPrompt.trim().ifEmpty {
+                    "أنت مساعد ذكي محترف تعمل على هاتف أندرويد باللغة العربية."
+                },
+                modelId = cleanModel,
+                thinkingSupportType = spec.type.name,
+                thinkingLevel = thinkingLevel.apiValue,
+                thinkingBudget = thinkingBudget,
+                includeThoughts = includeThoughts,
+                temperature = temperature,
+                webSearchEnabled = webSearchEnabled,
+                phoneControlEnabled = phoneControlEnabled,
+                liveVisionEnabled = liveVisionEnabled,
+                voiceRepliesEnabled = voiceRepliesEnabled,
+                createdAt = old?.createdAt ?: now,
+                updatedAt = now
+            )
+            db.botDao().upsert(entity)
+            _selectedBotId.value = botId
+            _toastMessage.value = if (existingId == null) "تم إنشاء البوت: $cleanName" else "تم تحديث البوت: $cleanName"
+        }
+    }
+
+    fun deleteBot(botId: String) {
+        viewModelScope.launch {
+            val currentList = db.botDao().observeAll()
+            db.botDao().deleteById(botId)
+            if (db.botDao().getBotCount() == 0) {
+                container.ensureDefaults()
+            } else if (_selectedBotId.value == botId) {
+                val remaining = bots.value.firstOrNull { it.id != botId }
+                _selectedBotId.value = remaining?.id
+            }
+            _toastMessage.value = "تم حذف البوت وسجله."
+        }
+    }
+
+    fun toggleLiveVision() {
+        val bot = activeBot.value ?: return
+        viewModelScope.launch {
+            val next = !bot.liveVisionEnabled
+            db.botDao().upsert(bot.copy(liveVisionEnabled = next, updatedAt = System.currentTimeMillis()))
+            container.agentEngine.setLiveVisionEnabled(next)
+            _toastMessage.value = if (next) "تم تفعيل الرؤية اللحظية للشاشة" else "تم إيقاف الرؤية اللحظية"
+        }
+    }
+
+    fun toggleFloatingHud() {
+        val ctx = getApplication<Application>()
+        if (!Settings.canDrawOverlays(ctx)) {
+            _toastMessage.value = "يرجى تفعيل صلاحية الظهور فوق التطبيقات أولاً."
+            return
+        }
+        val botId = activeBot.value?.id ?: "default-monolith-agent"
+        if (FloatingHudService.isRunning.value) {
+            FloatingHudService.stop(ctx)
+        } else {
+            FloatingHudService.start(ctx, botId)
+        }
+    }
+
+    fun sendMessage(text: String, attachScreen: Boolean = false) {
+        val bot = activeBot.value ?: return
+        val atts = _pendingAttachments.value
+        _pendingAttachments.value = emptyList()
+        container.agentEngine.sendUserPrompt(
+            botId = bot.id,
+            userText = text,
+            pendingAttachments = atts,
+            attachCurrentScreenSnapshot = attachScreen
+        )
+    }
+
+    fun toggleDirectVoiceTalk() {
+        val bot = activeBot.value ?: return
+        if (isListening.value) {
+            container.voiceManager.stopListening()
+        } else {
+            container.agentEngine.startDirectVoiceCommand(bot.id)
+        }
+    }
+
+    fun stopAgentOrSpeech() {
+        container.agentEngine.cancelCurrentRun()
+    }
+
+    fun speakMessage(text: String) {
+        if (isSpeaking.value) {
+            container.voiceManager.stopSpeaking()
+        } else {
+            container.voiceManager.speak(text)
+        }
+    }
+
+    fun copyMessage(message: ChatMessageEntity) {
+        FileUtils.copyToClipboard(getApplication(), "Monolith Message", message.text)
+        _toastMessage.value = "تم نسخ الرسالة."
+    }
+
+    fun deleteMessage(messageId: String) {
+        viewModelScope.launch {
+            db.chatMessageDao().deleteById(messageId)
+            _toastMessage.value = "تم حذف الرسالة."
+        }
+    }
+
+    fun clearBotChatHistory() {
+        val bot = activeBot.value ?: return
+        viewModelScope.launch {
+            db.chatMessageDao().clearBotHistory(bot.id)
+            _toastMessage.value = "تم مسح سجل المحادثة."
+        }
+    }
+
+    fun addAttachmentFromUri(uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val att = FileUtils.copyUriToInternalAttachment(getApplication(), uri)
+            if (att != null) {
+                _pendingAttachments.value = _pendingAttachments.value + att
+            } else {
+                _toastMessage.value = "تعذر قراءة الملف المحدد."
+            }
+        }
+    }
+
+    fun addCameraCapturedFile(file: File) {
+        viewModelScope.launch(Dispatchers.IO) {
+            if (file.exists() && file.length() > 0) {
+                val uri = Uri.fromFile(file)
+                val att = FileUtils.copyUriToInternalAttachment(getApplication(), uri)
+                if (att != null) {
+                    _pendingAttachments.value = _pendingAttachments.value + att
+                }
+            }
+        }
+    }
+
+    fun removePendingAttachment(id: String) {
+        _pendingAttachments.value = _pendingAttachments.value.filterNot { it.id == id }
+    }
+
+    fun importBulkKeys(rawText: String) {
+        viewModelScope.launch {
+            val res = container.keyManager.importBulkKeys(rawText)
+            _toastMessage.value = if (res.totalParsed == 0) {
+                "لم يتم العثور على مفاتيح صالحة في النص."
+            } else {
+                "تم استيراد ${res.addedNew} مفتاح جديد (تخطي ${res.skippedDuplicates} مكرر)."
+            }
+        }
+    }
+
+    fun importKeysFromFileUri(uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val text = getApplication<Application>().contentResolver.openInputStream(uri)
+                    ?.bufferedReader()?.use { it.readText() }.orEmpty()
+                val res = container.keyManager.importBulkKeys(text)
+                _toastMessage.value = "تم استيراد ${res.addedNew} مفتاح من الملف (الإجمالي المكتشف: ${res.totalParsed})."
+            } catch (_: Exception) {
+                _toastMessage.value = "تعذر قراءة ملف المفاتيح."
+            }
+        }
+    }
+
+    fun testAllKeys() {
+        if (_isTestingKeys.value) return
+        viewModelScope.launch {
+            _isTestingKeys.value = true
+            try {
+                val keys = container.keyManager.getAllKeysOnce()
+                val sem = Semaphore(10)
+                var validCount = 0
+                coroutineScope {
+                    val checks = keys.map { key ->
+                        async(Dispatchers.IO) {
+                            sem.withPermit {
+                                container.geminiClient.testSingleKey(key)
+                            }
+                        }
+                    }
+                    validCount = checks.awaitAll().count { it }
+                }
+                _toastMessage.value = "نتيجة الفحص: $validCount من أصل ${keys.size} مفتاح يعمل بكفاءة."
+            } finally {
+                _isTestingKeys.value = false
+            }
+        }
+    }
+
+    fun resetKeyCooldowns() {
+        viewModelScope.launch {
+            container.keyManager.resetAllCooldowns()
+            _toastMessage.value = "تم تصفير استراحة جميع المفاتيح الصالحة."
+        }
+    }
+
+    fun deleteKey(id: Long) {
+        viewModelScope.launch { container.keyManager.deleteKey(id) }
+    }
+
+    fun deleteInvalidKeys() {
+        viewModelScope.launch {
+            container.keyManager.deleteInvalidKeys()
+            _toastMessage.value = "تم حذف المفاتيح التالفة."
+        }
+    }
+
+    fun deleteAllKeys() {
+        viewModelScope.launch {
+            container.keyManager.deleteAllKeys()
+            _toastMessage.value = "تم مسح جميع المفاتيح."
+        }
+    }
+
+    fun fetchAvailableModels() {
+        if (_isFetchingModels.value) return
+        viewModelScope.launch {
+            _isFetchingModels.value = true
+            try {
+                val res = container.geminiClient.fetchAvailableModels()
+                res.fold(
+                    onSuccess = { list ->
+                        _toastMessage.value = "تم استجلاب ${list.size} نموذج حقيقي متوفر من Gemini."
+                    },
+                    onFailure = { err ->
+                        _toastMessage.value = err.message ?: "فشل استجلاب النماذج."
+                    }
+                )
+            } finally {
+                _isFetchingModels.value = false
+            }
+        }
+    }
+}
