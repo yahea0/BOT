@@ -91,6 +91,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     init {
         refreshPermissionsState()
         viewModelScope.launch {
+            container.keyManager.clearExpiredAndTransientCooldownsOnBoot()
+        }
+        viewModelScope.launch {
             activeBot.collect { bot ->
                 if (bot != null) {
                     container.agentEngine.setLiveVisionEnabled(bot.liveVisionEnabled)
@@ -327,14 +330,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val keys = container.keyManager.getAllKeysOnce()
                 val sem = Semaphore(10)
                 val validCount = coroutineScope {
-                    val checks = keys.map { key ->
+                    keys.map { key ->
                         async(Dispatchers.IO) {
                             sem.withPermit {
                                 container.geminiClient.testSingleKey(key)
                             }
                         }
-                    }
-                    checks.awaitAll().count { it }
+                    }.awaitAll().count { it }
                 }
                 _toastMessage.value = "نتيجة الفحص: $validCount من أصل ${keys.size} مفتاح يعمل بكفاءة."
             } finally {
