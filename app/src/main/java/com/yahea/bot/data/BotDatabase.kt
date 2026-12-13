@@ -12,6 +12,8 @@ import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 
 @Entity(
@@ -59,6 +61,7 @@ data class BotEntity(
     val thinkingBudget: Int = -1,
     val includeThoughts: Boolean = true,
     val temperature: Float? = null,
+    val contextTokenLimit: Int = 1_000_000,
     val webSearchEnabled: Boolean = true,
     val phoneControlEnabled: Boolean = true,
     val liveVisionEnabled: Boolean = false,
@@ -82,7 +85,7 @@ data class BotEntity(
 data class ChatMessageEntity(
     @PrimaryKey val id: String,
     val botId: String,
-    val role: String, // "user" | "model"
+    val role: String,
     val text: String,
     val thoughtsText: String? = null,
     val attachmentsJson: String = "[]",
@@ -186,7 +189,7 @@ interface ChatMessageDao {
         BotEntity::class,
         ChatMessageEntity::class
     ],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class BotDatabase : RoomDatabase() {
@@ -199,13 +202,20 @@ abstract class BotDatabase : RoomDatabase() {
         @Volatile
         private var INSTANCE: BotDatabase? = null
 
+        private val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE bots ADD COLUMN contextTokenLimit INTEGER NOT NULL DEFAULT 1000000")
+            }
+        }
+
         fun getInstance(context: Context): BotDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
                     context.applicationContext,
                     BotDatabase::class.java,
                     "monolith_bot.db"
-                ).fallbackToDestructiveMigration(true)
+                ).addMigrations(MIGRATION_1_2)
+                    .fallbackToDestructiveMigration(true)
                     .build()
                     .also { INSTANCE = it }
             }
