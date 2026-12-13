@@ -1,0 +1,781 @@
+package com.yahea.bot.network
+
+import android.content.Context
+import android.util.Base64
+import com.yahea.bot.data.ApiKeyEntity
+import com.yahea.bot.data.AttachmentItem
+import com.yahea.bot.data.BotEntity
+import com.yahea.bot.data.ChatMessageEntity
+import com.yahea.bot.data.GeminiModelDao
+import com.yahea.bot.data.GeminiModelEntity
+import com.yahea.bot.data.GroundingSource
+import com.yahea.bot.data.ModelCapabilityResolver
+import com.yahea.bot.data.ThinkingLevelOption
+import com.yahea.bot.data.ThinkingSupportType
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.floatOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.asRequestBody
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.File
+import java.io.FileOutputStream
+
+data class FunctionCallPart(
+    val id: String?,
+    val name: String,
+    val args: JsonObject
+)
+
+data class GeminiGenerationResult(
+    val text: String,
+    val thoughtsText: String?,
+    val functionCalls: List<FunctionCallPart>,
+    val groundingSources: List<GroundingSource>,
+    val rawModelPartsJson: String,
+    val usedKeyLabel: String
+)
+
+class GeminiApiException(
+    val httpCode: Int,
+    message: String
+) : Exception(message)
+
+class GeminiApiClient(
+    private val context: Context,
+    private val okHttp: OkHttpClient,
+    private val json: Json,
+    private val keyManager: SmartKeyManager,
+    private val modelDao: GeminiModelDao
+) {
+    companion object {
+        private const val BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+        private const val UPLOAD_URL = "https://generativelanguage.googleapis.com/upload/v1beta/files"
+        private const val INLINE_FILE_LIMIT_BYTES = 8L * 1024L * 1024L // 8 MB
+    }
+
+    suspend fun fetchAvailableModels(): Result<List<GeminiModelEntity>> = withContext(Dispatchers.IO) {
+        runWithKeyFailover(modelId = "models-list") { apiKey ->
+            val collected = mutableListOf<GeminiModelEntity>()
+            var pageToken: String? = null
+            var safetyPages = 0
+
+            do {
+                safetyPages++
+                val url = buildString {
+                    append("$BASE_URL/models?pageSize=100")
+                    if (!pageToken.isNullOrBlank()) {
+                        append("&pageToken=$pageToken")
+                    }
+                }
+                val request = Request.Builder()
+                    .url(url)
+                    .get()
+                    .addHeader("x-goog-api-key", apiKey.apiKey)
+                    .build()
+
+                okHttp.newCall(request).execute().use { response ->
+                    val bodyStr = response.body?.string().orEmpty()
+                    if (!response.isSuccessful) {
+                        throw GeminiApiException(response.code, bodyStr)
+                    }
+                    val root = json.parseToJsonElement(bodyStr).jsonObject
+                    val modelsArray = root["models"]?.jsonArray ?: JsonArray(emptyList())
+                    val now = System.currentTimeMillis()
+
+                    for (item in modelsArray) {
+                        val obj = item.jsonObject
+                        val fullName = obj["name"]?.jsonPrimitive?.content ?: continue
+                        val cleanId = fullName.removePrefix("models/")
+                        val methods = obj["supportedGenerationMethods"]?.jsonArray
+                            ?.mapNotNull { it.jsonPrimitive.content }
+                            ?: emptyList()
+
+                        if ("generateContent" !in methods) continue
+
+                        val displayName = obj["displayName"]?.jsonPrimitive?.content ?: cleanId
+                        val description = obj["description"]?.jsonPrimitive?.content ?: ""
+                        val inputLimit = obj["inputTokenLimit"]?.jsonPrimitive?.intOrNull ?: 1_048_576
+                        val outputLimit = obj["outputTokenLimit"]?.jsonPrimitive?.intOrNull ?: 8192
+                        val apiThinking = obj["thinking"]?.jsonPrimitive?.booleanOrNull
+
+                        val inferredThinking = apiThinking ?: (
+                            (cleanId.contains("gemini-4") ||
+                                cleanId.contains("gemini-3") ||
+                                cleanId.contains("gemini-2.5") ||
+                                cleanId.contains("thinking")) &&
+                                !cleanId.contains("transcribe") &&
+                                !cleanId.contains("-tts") &&
+                                !cleanId.contains("embedding")
+                            )
+
+                        collected.add(
+                            GeminiModelEntity(
+                                modelId = cleanId,
+                                displayName = displayName,
+                                description = description,
+                                inputTokenLimit = inputLimit,
+                                outputTokenLimit = outputLimit,
+                                supportsThinking = inferredThinking,
+                                defaultTemperature = obj["temperature"]?.jsonPrimitive?.floatOrNull,
+                                maxTemperature = obj["maxTemperature"]?.jsonPrimitive?.floatOrNull,
+                                defaultTopP = obj["topP"]?.jsonPrimitive?.floatOrNull,
+                                defaultTopK = obj["topK"]?.jsonPrimitive?.intOrNull,
+                                supportedMethodsJson = JsonArray(methods.map { JsonPrimitive(it) }).toString(),
+                                fetchedAtMs = now
+                            )
+                        )
+                    }
+                    pageToken = root["nextPageToken"]?.jsonPrimitive?.content
+                }
+            } while (!pageToken.isNullOrBlank() && safetyPages < 10)
+
+            val sorted = collected.sortedWith(
+                compareByDescending<GeminiModelEntity> { it.modelId.contains("gemini-4") }
+                    .thenByDescending { it.modelId.contains("gemini-3") }
+                    .thenByDescending { it.modelId.contains("gemini-2.5") }
+                    .thenBy { it.displayName }
+            )
+            modelDao.clearAll()
+            modelDao.upsertAll(sorted)
+            sorted
+        }
+    }
+
+    suspend fun testSingleKey(key: ApiKeyEntity): Boolean = withContext(Dispatchers.IO) {
+        val request = Request.Builder()
+            .url("$BASE_URL/models?pageSize=1")
+            .get()
+            .addHeader("x-goog-api-key", key.apiKey)
+            .build()
+        try {
+            okHttp.newCall(request).execute().use { response ->
+                val body = response.body?.string().orEmpty()
+                if (response.isSuccessful) {
+                    keyManager.markSuccess(key.id, "models-list")
+                    true
+                } else {
+                    keyManager.reportError(key, "models-list", response.code, body)
+                    false
+                }
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    suspend fun generateTurn(
+        bot: BotEntity,
+        contents: JsonArray,
+        functionDeclarations: JsonArray?,
+        enableNativeSearch: Boolean,
+        systemInstructionText: String
+    ): Result<GeminiGenerationResult> = withContext(Dispatchers.IO) {
+        val cleanModelId = bot.modelId.removePrefix("models/")
+        val modelMeta = modelDao.getById(cleanModelId)
+
+        var useServerSearch = enableNativeSearch
+        var downgradeThinkingOnce = false
+
+        runWithKeyFailover(modelId = cleanModelId) { apiKey ->
+            var last400Exception: GeminiApiException? = null
+            for (attempt in 0..2) {
+                val payload = buildGenerateContentPayload(
+                    bot = bot,
+                    modelMeta = modelMeta,
+                    contents = contents,
+                    functionDeclarations = functionDeclarations,
+                    includeGoogleSearch = useServerSearch,
+                    downgradeThinking = downgradeThinkingOnce,
+                    systemInstructionText = systemInstructionText
+                )
+
+                val body = payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
+                val request = Request.Builder()
+                    .url("$BASE_URL/models/$cleanModelId:generateContent")
+                    .post(body)
+                    .addHeader("x-goog-api-key", apiKey.apiKey)
+                    .addHeader("Content-Type", "application/json")
+                    .build()
+
+                okHttp.newCall(request).execute().use { response ->
+                    val responseStr = response.body?.string().orEmpty()
+                    if (response.isSuccessful) {
+                        return@runWithKeyFailover parseGenerateResponse(responseStr, apiKey.label)
+                    }
+
+                    val lower = responseStr.lowercase()
+                    if (response.code == 400) {
+                        if (useServerSearch && (
+                                lower.contains("include_server_side_tool_invocations") ||
+                                    lower.contains("multiple tools") ||
+                                    lower.contains("search tool") ||
+                                    lower.contains("built-in")
+                                )
+                        ) {
+                            useServerSearch = false
+                            last400Exception = GeminiApiException(response.code, responseStr)
+                            continue
+                        }
+                        if (!downgradeThinkingOnce && (
+                                lower.contains("thinking") ||
+                                    lower.contains("thinkinglevel") ||
+                                    lower.contains("thinkingbudget")
+                                )
+                        ) {
+                            downgradeThinkingOnce = true
+                            last400Exception = GeminiApiException(response.code, responseStr)
+                            continue
+                        }
+                    }
+                    throw GeminiApiException(response.code, responseStr)
+                }
+            }
+            throw (last400Exception ?: GeminiApiException(400, "Bad Request"))
+        }
+    }
+
+    private fun buildGenerateContentPayload(
+        bot: BotEntity,
+        modelMeta: GeminiModelEntity?,
+        contents: JsonArray,
+        functionDeclarations: JsonArray?,
+        includeGoogleSearch: Boolean,
+        downgradeThinking: Boolean,
+        systemInstructionText: String
+    ): JsonObject {
+        val cleanModelId = bot.modelId.removePrefix("models/")
+        val spec = ModelCapabilityResolver.resolveThinkingSpec(
+            modelId = cleanModelId,
+            supportsThinkingFromApi = modelMeta?.supportsThinking
+        )
+
+        return buildJsonObject {
+            if (systemInstructionText.isNotBlank()) {
+                put("systemInstruction", buildJsonObject {
+                    put("parts", buildJsonArray {
+                        add(buildJsonObject { put("text", systemInstructionText) })
+                    })
+                })
+            }
+
+            put("contents", contents)
+
+            val hasFunctions = functionDeclarations != null && functionDeclarations.isNotEmpty()
+            if (hasFunctions || includeGoogleSearch) {
+                put("tools", buildJsonArray {
+                    if (hasFunctions) {
+                        add(buildJsonObject {
+                            put("functionDeclarations", functionDeclarations!!)
+                        })
+                    }
+                    if (includeGoogleSearch) {
+                        add(buildJsonObject {
+                            put("google_search", buildJsonObject { })
+                        })
+                    }
+                })
+                if (hasFunctions && includeGoogleSearch) {
+                    put("toolConfig", buildJsonObject {
+                        put("includeServerSideToolInvocations", true)
+                    })
+                }
+            }
+
+            put("generationConfig", buildJsonObject {
+                val maxOut = (modelMeta?.outputTokenLimit ?: 65536).coerceIn(8192, 65536)
+                put("maxOutputTokens", maxOut)
+
+                if (ModelCapabilityResolver.supportsSamplingParams(cleanModelId) && bot.temperature != null) {
+                    val maxTemp = modelMeta?.maxTemperature ?: 2.0f
+                    put("temperature", bot.temperature.coerceIn(0f, maxTemp))
+                }
+
+                if (!downgradeThinking) {
+                    when (spec.type) {
+                        ThinkingSupportType.LEVEL -> {
+                            val selected = ThinkingLevelOption.fromApi(bot.thinkingLevel)
+                            val valid = if (selected in spec.supportedLevels) selected else spec.defaultLevel
+                            put("thinkingConfig", buildJsonObject {
+                                put("thinkingLevel", valid.apiValue)
+                                put("includeThoughts", bot.includeThoughts)
+                            })
+                        }
+                        ThinkingSupportType.BUDGET -> {
+                            val rawBudget = bot.thinkingBudget
+                            val validBudget = when {
+                                rawBudget == -1 -> -1
+                                rawBudget == 0 && spec.supportsOffBudget -> 0
+                                rawBudget <= 0 -> spec.minBudget.coerceAtLeast(128)
+                                else -> rawBudget.coerceIn(spec.minBudget, spec.maxBudget)
+                            }
+                            put("thinkingConfig", buildJsonObject {
+                                put("thinkingBudget", validBudget)
+                                if (validBudget != 0) {
+                                    put("includeThoughts", bot.includeThoughts)
+                                }
+                            })
+                        }
+                        ThinkingSupportType.NONE -> {
+                            // لا يتم إرسال thinkingConfig أبداً للنماذج غير الداعمة للتفكير
+                        }
+                    }
+                }
+            })
+        }
+    }
+
+    private fun parseGenerateResponse(responseStr: String, usedKeyLabel: String): GeminiGenerationResult {
+        val root = json.parseToJsonElement(responseStr).jsonObject
+        val candidates = root["candidates"]?.jsonArray
+        if (candidates == null || candidates.isEmpty()) {
+            val blockReason = root["promptFeedback"]?.jsonObject?.get("blockReason")?.jsonPrimitive?.content
+            throw GeminiApiException(422, "لم يُرجع النموذج استجابة (${blockReason ?: "فارغ"})")
+        }
+
+        val candidate = candidates[0].jsonObject
+        val contentObj = candidate["content"]?.jsonObject
+        val partsArray = contentObj?.get("parts")?.jsonArray ?: JsonArray(emptyList())
+
+        val answerBuilder = StringBuilder()
+        val thoughtsBuilder = StringBuilder()
+        val calls = mutableListOf<FunctionCallPart>()
+
+        for (partEl in partsArray) {
+            val part = partEl.jsonObject
+            val isThought = part["thought"]?.jsonPrimitive?.booleanOrNull == true
+            val textVal = part["text"]?.jsonPrimitive?.content
+            if (!textVal.isNullOrEmpty()) {
+                if (isThought) {
+                    if (thoughtsBuilder.isNotEmpty()) thoughtsBuilder.append("\n")
+                    thoughtsBuilder.append(textVal)
+                } else {
+                    if (answerBuilder.isNotEmpty()) answerBuilder.append("\n")
+                    answerBuilder.append(textVal)
+                }
+            }
+
+            val fcObj = part["functionCall"]?.jsonObject
+            if (fcObj != null) {
+                val fcName = fcObj["name"]?.jsonPrimitive?.content ?: continue
+                val fcArgs = fcObj["args"]?.jsonObject ?: buildJsonObject { }
+                val fcId = fcObj["id"]?.jsonPrimitive?.content
+                calls.add(FunctionCallPart(id = fcId, name = fcName, args = fcArgs))
+            }
+        }
+
+        val sources = mutableListOf<GroundingSource>()
+        val groundingMeta = candidate["groundingMetadata"]?.jsonObject
+        val chunks = groundingMeta?.get("groundingChunks")?.jsonArray
+        if (chunks != null) {
+            for (chunk in chunks) {
+                val web = chunk.jsonObject["web"]?.jsonObject ?: continue
+                val uri = web["uri"]?.jsonPrimitive?.content ?: continue
+                val title = web["title"]?.jsonPrimitive?.content ?: uri
+                sources.add(GroundingSource(title = title, uri = uri))
+            }
+        }
+
+        return GeminiGenerationResult(
+            text = answerBuilder.toString().trim(),
+            thoughtsText = thoughtsBuilder.toString().trim().takeIf { it.isNotEmpty() },
+            functionCalls = calls,
+            groundingSources = sources.distinctBy { it.uri },
+            rawModelPartsJson = partsArray.toString(),
+            usedKeyLabel = usedKeyLabel
+        )
+    }
+
+    suspend fun groundedWebSearch(query: String, preferredModelId: String): Result<Pair<String, List<GroundingSource>>> =
+        withContext(Dispatchers.IO) {
+            val searchModel = preferredModelId.removePrefix("models/")
+                .takeIf { it.contains("flash") || it.contains("hydrogen") || it.contains("gemini-3") || it.contains("gemini-4") }
+                ?: "gemini-3.8-flash"
+
+            runWithKeyFailover(modelId = searchModel) { apiKey ->
+                val payload = buildJsonObject {
+                    put("contents", buildJsonArray {
+                        add(buildJsonObject {
+                            put("role", "user")
+                            put("parts", buildJsonArray {
+                                add(buildJsonObject { put("text", query) })
+                            })
+                        })
+                    })
+                    put("tools", buildJsonArray {
+                        add(buildJsonObject {
+                            put("google_search", buildJsonObject { })
+                        })
+                    })
+                }
+                val request = Request.Builder()
+                    .url("$BASE_URL/models/$searchModel:generateContent")
+                    .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                    .addHeader("x-goog-api-key", apiKey.apiKey)
+                    .build()
+
+                okHttp.newCall(request).execute().use { resp ->
+                    val bodyStr = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) throw GeminiApiException(resp.code, bodyStr)
+                    val parsed = parseGenerateResponse(bodyStr, apiKey.label)
+                    parsed.text to parsed.groundingSources
+                }
+            }
+        }
+
+    suspend fun generateImageToFile(prompt: String, outputFile: File): Result<File> =
+        withContext(Dispatchers.IO) {
+            val catalog = modelDao.getAllOnce()
+            val candidateModels = listOfNotNull(
+                catalog.firstOrNull { it.modelId.contains("nano-banana-3") }?.modelId,
+                catalog.firstOrNull { it.modelId.contains("3.1-flash-image") }?.modelId,
+                catalog.firstOrNull { it.modelId.contains("image") && !it.modelId.contains("lite") }?.modelId,
+                "gemini-3.1-flash-image",
+                "gemini-2.5-flash-image"
+            ).distinct()
+
+            var lastError: Throwable? = null
+            for (imgModel in candidateModels) {
+                val res = runWithKeyFailover(modelId = imgModel) { apiKey ->
+                    val payload = buildJsonObject {
+                        put("contents", buildJsonArray {
+                            add(buildJsonObject {
+                                put("role", "user")
+                                put("parts", buildJsonArray {
+                                    add(buildJsonObject { put("text", prompt) })
+                                })
+                            })
+                        })
+                        put("generationConfig", buildJsonObject {
+                            put("responseModalities", buildJsonArray {
+                                add(JsonPrimitive("TEXT"))
+                                add(JsonPrimitive("IMAGE"))
+                            })
+                        })
+                    }
+
+                    val request = Request.Builder()
+                        .url("$BASE_URL/models/${imgModel.removePrefix("models/")}:generateContent")
+                        .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                        .addHeader("x-goog-api-key", apiKey.apiKey)
+                        .build()
+
+                    okHttp.newCall(request).execute().use { resp ->
+                        val bodyStr = resp.body?.string().orEmpty()
+                        if (!resp.isSuccessful) throw GeminiApiException(resp.code, bodyStr)
+
+                        val root = json.parseToJsonElement(bodyStr).jsonObject
+                        val parts = root["candidates"]?.jsonArray?.firstOrNull()
+                            ?.jsonObject?.get("content")?.jsonObject?.get("parts")?.jsonArray
+                            ?: throw GeminiApiException(422, "لم يتم إرجاع صورة")
+
+                        for (partEl in parts) {
+                            val inlineData = partEl.jsonObject["inlineData"]?.jsonObject ?: continue
+                            val dataB64 = inlineData["data"]?.jsonPrimitive?.content ?: continue
+                            val bytes = Base64.decode(dataB64, Base64.DEFAULT)
+                            outputFile.parentFile?.mkdirs()
+                            FileOutputStream(outputFile).use { it.write(bytes) }
+                            return@runWithKeyFailover outputFile
+                        }
+                        throw GeminiApiException(422, "لم يحتوِ الرد على بيانات صورة")
+                    }
+                }
+                if (res.isSuccess) return@withContext res
+                lastError = res.exceptionOrNull()
+            }
+            Result.failure(lastError ?: Exception("تعذر توليد الصورة عبر النماذج المتوفرة"))
+        }
+
+    suspend fun attachmentToPartJson(item: AttachmentItem, apiKeyForLargeUpload: String?): JsonObject =
+        withContext(Dispatchers.IO) {
+            val file = File(item.localPath)
+            if (!file.exists()) {
+                return@withContext buildJsonObject {
+                    put("text", "[ملف مرفق غير متوفر محلياً: ${item.displayName}]")
+                }
+            }
+
+            if (item.geminiFileUri != null) {
+                return@withContext buildJsonObject {
+                    put("fileData", buildJsonObject {
+                        put("mimeType", item.mimeType)
+                        put("fileUri", item.geminiFileUri)
+                    })
+                }
+            }
+
+            if (file.length() <= INLINE_FILE_LIMIT_BYTES) {
+                val bytes = file.readBytes()
+                val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+                return@withContext buildJsonObject {
+                    put("inlineData", buildJsonObject {
+                        put("mimeType", item.mimeType)
+                        put("data", b64)
+                    })
+                }
+            }
+
+            // الملفات الكبيرة > 8MB تُرفع عبر Gemini Files API
+            if (apiKeyForLargeUpload != null) {
+                val uploadedUri = uploadFileResumable(file, item.mimeType, item.displayName, apiKeyForLargeUpload)
+                if (uploadedUri != null) {
+                    return@withContext buildJsonObject {
+                        put("fileData", buildJsonObject {
+                            put("mimeType", item.mimeType)
+                            put("fileUri", uploadedUri)
+                        })
+                    }
+                }
+            }
+
+            // في حال فشل الرفع للملف النصي
+            if (item.mimeType.startsWith("text/") || item.mimeType.contains("json")) {
+                val textSnippet = file.readText().take(40_000)
+                return@withContext buildJsonObject {
+                    put("text", "محتوى الملف (${item.displayName}):\n$textSnippet")
+                }
+            }
+
+            buildJsonObject {
+                put("text", "[ملف كبير جداً لم يتم رفعه: ${item.displayName}]")
+            }
+        }
+
+    private suspend fun uploadFileResumable(
+        file: File,
+        mimeType: String,
+        displayName: String,
+        apiKey: String
+    ): String? {
+        val startMetadata = buildJsonObject {
+            put("file", buildJsonObject { put("displayName", displayName) })
+        }.toString()
+
+        val startReq = Request.Builder()
+            .url(UPLOAD_URL)
+            .post(startMetadata.toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .addHeader("x-goog-api-key", apiKey)
+            .addHeader("X-Goog-Upload-Protocol", "resumable")
+            .addHeader("X-Goog-Upload-Command", "start")
+            .addHeader("X-Goog-Upload-Header-Content-Length", file.length().toString())
+            .addHeader("X-Goog-Upload-Header-Content-Type", mimeType)
+            .build()
+
+        val uploadSessionUrl = okHttp.newCall(startReq).execute().use { resp ->
+            if (!resp.isSuccessful) return null
+            resp.header("X-Goog-Upload-URL")
+        } ?: return null
+
+        val uploadReq = Request.Builder()
+            .url(uploadSessionUrl)
+            .post(file.asRequestBody(mimeType.toMediaType()))
+            .addHeader("X-Goog-Upload-Offset", "0")
+            .addHeader("X-Goog-Upload-Command", "upload, finalize")
+            .build()
+
+        val fileObj = okHttp.newCall(uploadReq).execute().use { resp ->
+            val str = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) return null
+            json.parseToJsonElement(str).jsonObject["file"]?.jsonObject
+        } ?: return null
+
+        val uri = fileObj["uri"]?.jsonPrimitive?.content ?: return null
+        val name = fileObj["name"]?.jsonPrimitive?.content ?: return uri
+        var state = fileObj["state"]?.jsonPrimitive?.content ?: "ACTIVE"
+
+        var polls = 0
+        while (state == "PROCESSING" && polls < 15) {
+            delay(1500L)
+            polls++
+            val checkReq = Request.Builder()
+                .url("$BASE_URL/$name")
+                .get()
+                .addHeader("x-goog-api-key", apiKey)
+                .build()
+            okHttp.newCall(checkReq).execute().use { r ->
+                if (r.isSuccessful) {
+                    val obj = json.parseToJsonElement(r.body?.string().orEmpty()).jsonObject
+                    state = obj["state"]?.jsonPrimitive?.content ?: "ACTIVE"
+                }
+            }
+        }
+        return uri
+    }
+
+    suspend fun fetchWebpageText(url: String): Result<String> = withContext(Dispatchers.IO) {
+        try {
+            val req = Request.Builder()
+                .url(url)
+                .get()
+                .addHeader("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36")
+                .build()
+            okHttp.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    return@withContext Result.failure(Exception("HTTP ${resp.code}"))
+                }
+                val raw = resp.body?.string().orEmpty()
+                val stripped = raw
+                    .replace(Regex("<script[^>]*>[\\s\\S]*?</script>", RegexOption.IGNORE_CASE), " ")
+                    .replace(Regex("<style[^>]*>[\\s\\S]*?</style>", RegexOption.IGNORE_CASE), " ")
+                    .replace(Regex("<[^>]+>"), " ")
+                    .replace(Regex("\\s+"), " ")
+                    .trim()
+                Result.success(stripped.take(15_000))
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun downloadUrlToFile(url: String, targetFile: File): Result<Pair<File, String>> =
+        withContext(Dispatchers.IO) {
+            try {
+                val req = Request.Builder()
+                    .url(url)
+                    .get()
+                    .addHeader("User-Agent", "Mozilla/5.0 (Linux; Android 13) Mobile")
+                    .build()
+                okHttp.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        return@withContext Result.failure(Exception("فشل التنزيل: HTTP ${resp.code}"))
+                    }
+                    val mime = resp.header("Content-Type")?.substringBefore(";")?.trim()
+                        ?: "application/octet-stream"
+                    val body = resp.body ?: return@withContext Result.failure(Exception("ملف فارغ"))
+                    targetFile.parentFile?.mkdirs()
+                    body.byteStream().use { input ->
+                        FileOutputStream(targetFile).use { output ->
+                            input.copyTo(output)
+                        }
+                    }
+                    Result.success(targetFile to mime)
+                }
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+
+    suspend fun convertHistoryToContents(
+        history: List<ChatMessageEntity>,
+        currentApiKey: String?,
+        maxTurns: Int = 36
+    ): JsonArray {
+        val windowed = if (history.size > maxTurns) history.takeLast(maxTurns) else history
+        return buildJsonArray {
+            for (msg in windowed) {
+                if (msg.role == "model" && !msg.rawModelPartsJson.isNullOrBlank()) {
+                    try {
+                        val rawParts = json.parseToJsonElement(msg.rawModelPartsJson).jsonArray
+                        val nonFunctionParts = rawParts.filter { it.jsonObject["functionCall"] == null }
+                        if (nonFunctionParts.isNotEmpty()) {
+                            add(buildJsonObject {
+                                put("role", "model")
+                                put("parts", JsonArray(nonFunctionParts))
+                            })
+                            continue
+                        }
+                    } catch (_: Exception) {
+                    }
+                }
+
+                val partsList = mutableListOf<JsonElement>()
+                val attachments = try {
+                    json.decodeFromString<List<AttachmentItem>>(msg.attachmentsJson)
+                } catch (_: Exception) {
+                    emptyList()
+                }
+                for (att in attachments) {
+                    partsList.add(attachmentToPartJson(att, currentApiKey))
+                }
+                if (msg.text.isNotBlank()) {
+                    partsList.add(buildJsonObject { put("text", msg.text) })
+                }
+                if (partsList.isNotEmpty()) {
+                    add(buildJsonObject {
+                        put("role", if (msg.role == "model") "model" else "user")
+                        put("parts", JsonArray(partsList))
+                    })
+                }
+            }
+        }
+    }
+
+    /**
+     * نظام التبديل الذكي بين أكثر من 100 مفتاح عند نفاد الحصة أو حد السرعة
+     */
+    private suspend fun <T> runWithKeyFailover(
+        modelId: String,
+        block: suspend (ApiKeyEntity) -> T
+    ): Result<T> {
+        val allKeysCount = keyManager.getAllKeysOnce().size
+        if (allKeysCount == 0) {
+            return Result.failure(IllegalStateException("لا توجد مفاتيح Gemini API محفوظة. أضف مفتاحاً واحداً أو أكثر من الإعدادات."))
+        }
+
+        val triedIds = mutableSetOf<Long>()
+        val maxAttempts = allKeysCount.coerceIn(1, 150)
+        var lastException: Exception? = null
+
+        for (i in 0 until maxAttempts) {
+            val selected = keyManager.selectBestKey(modelId, triedIds)
+            if (selected == null) {
+                val waitMs = keyManager.getShortestCooldownRemainingMs(modelId)
+                if (waitMs in 1..15_000L && i == 0) {
+                    delay(waitMs)
+                    val retryKey = keyManager.selectBestKey(modelId, triedIds)
+                    if (retryKey != null) {
+                        triedIds.add(retryKey.id)
+                        try {
+                            val result = block(retryKey)
+                            keyManager.markSuccess(retryKey.id, modelId)
+                            return Result.success(result)
+                        } catch (e: GeminiApiException) {
+                            keyManager.reportError(retryKey, modelId, e.httpCode, e.message ?: "")
+                            lastException = e
+                            continue
+                        }
+                    }
+                }
+                break
+            }
+
+            triedIds.add(selected.id)
+            try {
+                val result = block(selected)
+                keyManager.markSuccess(selected.id, modelId)
+                return Result.success(result)
+            } catch (e: GeminiApiException) {
+                lastException = e
+                keyManager.reportError(selected, modelId, e.httpCode, e.message ?: "")
+                // أخطاء المفتاح أو الحصة تستمر فوراً للمفتاح التالي
+                val shouldRotate = e.httpCode == 429 || e.httpCode == 401 || e.httpCode == 403 || e.httpCode >= 500
+                if (!shouldRotate) {
+                    return Result.failure(e)
+                }
+            } catch (e: Exception) {
+                lastException = e
+                return Result.failure(e)
+            }
+        }
+
+        return Result.failure(
+            lastException ?: IllegalStateException("نفدت حصة جميع المفاتيح المتوفرة ($allKeysCount) لهذا النموذج حالياً.")
+        )
+    }
+}
