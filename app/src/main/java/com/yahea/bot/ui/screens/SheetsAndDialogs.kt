@@ -88,6 +88,7 @@ import com.yahea.bot.ui.theme.GlassPrimaryButton
 import com.yahea.bot.ui.theme.GlassSecondaryButton
 import com.yahea.bot.ui.theme.MonoColors
 import java.io.File
+import java.util.Locale
 import kotlin.math.roundToInt
 
 @Composable
@@ -372,7 +373,7 @@ fun KeysAndModelsSheet(
 fun BotsManagerSheet(
     bots: List<BotEntity>,
     activeBotId: String?,
-    models: List<GeminiModelEntity>,
+    models: List<GeminiModelEntity> = emptyList(),
     onSelectBot: (String) -> Unit,
     onCreateNew: () -> Unit,
     onEditBot: (BotEntity) -> Unit,
@@ -598,7 +599,6 @@ fun BotEditorDialog(
                     }
                 }
 
-                // قسم ذكاء النموذج الأصلي — يظهر فقط إذا كان النموذج المختار يدعم التفكير حقيقةً
                 if (thinkingSpec.type == ThinkingSupportType.LEVEL && thinkingSpec.supportedLevels.isNotEmpty()) {
                     HorizontalDivider(color = MonoColors.BorderHairline)
                     Text("مستوى ذكاء النموذج (Thinking Level)", color = MonoColors.PureWhite, fontWeight = FontWeight.Bold, fontSize = 13.sp)
@@ -669,7 +669,7 @@ fun BotEditorDialog(
                 if (supportsSampling) {
                     SwitchRow("تخصيص درجة الإبداع (Temperature)", tempEnabled) { tempEnabled = it }
                     if (tempEnabled) {
-                        Text("Temperature: ${String.format("%.2f", tempValue)}", color = MonoColors.WhiteSecondary, fontSize = 12.sp)
+                        Text("Temperature: ${String.format(Locale.US, "%.2f", tempValue)}", color = MonoColors.WhiteSecondary, fontSize = 12.sp)
                         Slider(
                             value = tempValue,
                             onValueChange = { tempValue = it },
