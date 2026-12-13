@@ -1,6 +1,7 @@
 package com.yahea.bot.network
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.util.Base64
 import com.yahea.bot.data.ApiKeyEntity
 import com.yahea.bot.data.AttachmentItem
@@ -63,12 +64,31 @@ class GeminiApiClient(
     private val okHttp: OkHttpClient,
     private val json: Json,
     private val keyManager: SmartKeyManager,
-    private val modelDao: GeminiModelDao
+    private val modelDao: GeminiModelDao,
+    private val prefs: SharedPreferences
 ) {
     companion object {
-        private const val BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
-        private const val UPLOAD_URL = "https://generativelanguage.googleapis.com/upload/v1beta/files"
-        private const val INLINE_FILE_LIMIT_BYTES = 8L * 1024L * 1024L
+        const val PREF_CUSTOM_RELAY_URL = "custom_relay_base_url"
+        private const val DEFAULT_HOST = "https://generativelanguage.googleapis.com"
+        private const val INLINE_FILE_LIMIT_BYTES = 6L * 1024L * 1024L
+    }
+
+    private fun apiHost(): String {
+        val custom = prefs.getString(PREF_CUSTOM_RELAY_URL, null)?.trim()?.trimEnd('/')
+        return if (!custom.isNullOrBlank() && (custom.startsWith("https://") || custom.startsWith("http://"))) {
+            custom
+        } else {
+            DEFAULT_HOST
+        }
+    }
+
+    private fun baseUrl(): String = "${apiHost()}/v1beta"
+    private fun uploadUrl(): String = "${apiHost()}/upload/v1beta/files"
+
+    fun getCustomRelayUrl(): String = prefs.getString(PREF_CUSTOM_RELAY_URL, "") ?: ""
+
+    fun setCustomRelayUrl(url: String) {
+        prefs.edit().putString(PREF_CUSTOM_RELAY_URL, url.trim().trimEnd('/')).apply()
     }
 
     suspend fun fetchAvailableModels(): Result<List<GeminiModelEntity>> = withContext(Dispatchers.IO) {
@@ -80,10 +100,8 @@ class GeminiApiClient(
             do {
                 safetyPages++
                 val url = buildString {
-                    append("$BASE_URL/models?pageSize=100")
-                    if (!pageToken.isNullOrBlank()) {
-                        append("&pageToken=$pageToken")
-                    }
+                    append("${baseUrl()}/models?pageSize=100")
+                    if (!pageToken.isNullOrBlank()) append("&pageToken=$pageToken")
                 }
                 val request = Request.Builder()
                     .url(url)
@@ -94,9 +112,7 @@ class GeminiApiClient(
                 val (httpCode, isSuccess, bodyStr) = okHttp.newCall(request).execute().use { response ->
                     Triple(response.code, response.isSuccessful, response.body?.string().orEmpty())
                 }
-                if (!isSuccess) {
-                    throw GeminiApiException(httpCode, bodyStr)
-                }
+                if (!isSuccess) throw GeminiApiException(httpCode, bodyStr)
 
                 val root = json.parseToJsonElement(bodyStr).jsonObject
                 val modelsArray = root["models"]?.jsonArray ?: JsonArray(emptyList())
@@ -148,7 +164,6 @@ class GeminiApiClient(
                 pageToken = root["nextPageToken"]?.jsonPrimitive?.content
             } while (!pageToken.isNullOrBlank() && safetyPages < 10)
 
-            // ترتيب ذكي يضع النماذج المتوفرة مجاناً والحديثة في المقدمة
             val sorted = collected.sortedWith(
                 compareByDescending<GeminiModelEntity> { it.modelId == "gemini-3.8-flash" }
                     .thenByDescending { it.modelId == "gemini-4-hydrogen" }
@@ -167,7 +182,7 @@ class GeminiApiClient(
 
     suspend fun testSingleKey(key: ApiKeyEntity): Boolean = withContext(Dispatchers.IO) {
         val request = Request.Builder()
-            .url("$BASE_URL/models?pageSize=1")
+            .url("${baseUrl()}/models?pageSize=1")
             .get()
             .addHeader("x-goog-api-key", key.apiKey)
             .build()
@@ -187,12 +202,16 @@ class GeminiApiClient(
         }
     }
 
-    suspend fun generateTurn(
+    /**
+     * اتصال بث حي حقيقي SSE (streamGenerateContent?alt=sse) يعرض التفكير والرد لحظة بلحظة مثل AI Studio
+     */
+    suspend fun generateTurnStreaming(
         bot: BotEntity,
         contents: JsonArray,
         functionDeclarations: JsonArray?,
         enableNativeSearch: Boolean,
-        systemInstructionText: String
+        systemInstructionText: String,
+        onStreamProgress: (liveThoughts: String, liveAnswer: String) -> Unit
     ): Result<GeminiGenerationResult> = withContext(Dispatchers.IO) {
         val cleanModelId = bot.modelId.removePrefix("models/")
         val modelMeta = modelDao.getById(cleanModelId)
@@ -220,24 +239,31 @@ class GeminiApiClient(
 
                 val body = payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
                 val request = Request.Builder()
-                    .url("$BASE_URL/models/$cleanModelId:generateContent")
+                    .url("${baseUrl()}/models/$cleanModelId:streamGenerateContent?alt=sse")
                     .post(body)
                     .addHeader("x-goog-api-key", apiKey.apiKey)
                     .addHeader("Content-Type", "application/json")
+                    .addHeader("Accept", "text/event-stream")
                     .build()
 
-                val (httpCode, isSuccess, responseStr) = okHttp.newCall(request).execute().use { response ->
-                    Triple(response.code, response.isSuccessful, response.body?.string().orEmpty())
+                val streamOutcome = okHttp.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        Triple(response.code, false, response.body?.string().orEmpty()) to null
+                    } else {
+                        val parsed = readSseStream(response.body?.byteStream(), apiKey.label, onStreamProgress)
+                        Triple(response.code, true, "") to parsed
+                    }
                 }
 
-                if (isSuccess) {
-                    return@runWithKeyFailover parseGenerateResponse(responseStr, apiKey.label)
+                val (meta, streamedResult) = streamOutcome
+                val (httpCode, isSuccess, errStr) = meta
+
+                if (isSuccess && streamedResult != null) {
+                    return@runWithKeyFailover streamedResult
                 }
 
-                val lower = responseStr.lowercase()
+                val lower = errStr.lowercase()
 
-                // مهم جداً: في الباقة المجانية من Gemini 3 و 4، إرسال google_search يردّ بـ 429 أو 400!
-                // نُعيد المحاولة فوراً على نفس المفتاح بدون google_search المدمج ونعتمد على أداة web_search بدلاً منه
                 if (useServerSearch && (httpCode == 400 || httpCode == 429)) {
                     val isBareSearchQuota429 = httpCode == 429 &&
                         !lower.contains("perminute") &&
@@ -254,7 +280,7 @@ class GeminiApiClient(
                     if (isBareSearchQuota429 || isSearch400) {
                         useServerSearch = false
                         keyManager.markNativeSearchUnsupported(apiKey.id)
-                        lastException = GeminiApiException(httpCode, responseStr)
+                        lastException = GeminiApiException(httpCode, errStr)
                         continue
                     }
                 }
@@ -267,7 +293,7 @@ class GeminiApiClient(
                             )
                     ) {
                         downgradeThinkingOnce = true
-                        lastException = GeminiApiException(httpCode, responseStr)
+                        lastException = GeminiApiException(httpCode, errStr)
                         continue
                     }
                     if (!stripToolsForGemma && (
@@ -277,15 +303,116 @@ class GeminiApiClient(
                             )
                     ) {
                         stripToolsForGemma = true
-                        lastException = GeminiApiException(httpCode, responseStr)
+                        lastException = GeminiApiException(httpCode, errStr)
                         continue
                     }
                 }
 
-                throw GeminiApiException(httpCode, responseStr)
+                throw GeminiApiException(httpCode, errStr)
             }
             throw (lastException ?: GeminiApiException(400, "Bad Request"))
         }
+    }
+
+    private fun readSseStream(
+        inputStream: java.io.InputStream?,
+        usedKeyLabel: String,
+        onStreamProgress: (liveThoughts: String, liveAnswer: String) -> Unit
+    ): GeminiGenerationResult {
+        if (inputStream == null) {
+            throw GeminiApiException(500, "انقطع تدفق البيانات من السيرفر")
+        }
+
+        val thoughtsBuilder = StringBuilder()
+        val answerBuilder = StringBuilder()
+        val calls = mutableListOf<FunctionCallPart>()
+        val sources = mutableListOf<GroundingSource>()
+        val collectedRawParts = mutableListOf<JsonObject>()
+        var lastUiEmitMs = 0L
+
+        inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+            while (true) {
+                val line = reader.readLine() ?: break
+                if (!line.startsWith("data:")) continue
+                val dataJson = line.removePrefix("data:").trim()
+                if (dataJson.isEmpty() || dataJson == "[DONE]") continue
+
+                val root = try {
+                    json.parseToJsonElement(dataJson).jsonObject
+                } catch (_: Exception) {
+                    continue
+                }
+
+                val candidate = root["candidates"]?.jsonArray?.firstOrNull()?.jsonObject ?: continue
+                val partsArray = candidate["content"]?.jsonObject?.get("parts")?.jsonArray
+
+                if (partsArray != null) {
+                    for (partEl in partsArray) {
+                        val part = partEl.jsonObject
+                        val isThought = part["thought"]?.jsonPrimitive?.booleanOrNull == true
+                        val textVal = part["text"]?.jsonPrimitive?.content
+
+                        if (!textVal.isNullOrEmpty()) {
+                            if (isThought) {
+                                thoughtsBuilder.append(textVal)
+                            } else {
+                                answerBuilder.append(textVal)
+                            }
+                        }
+
+                        val fcObj = part["functionCall"]?.jsonObject
+                        if (fcObj != null) {
+                            val fcName = fcObj["name"]?.jsonPrimitive?.content
+                            if (fcName != null) {
+                                val fcArgs = fcObj["args"]?.jsonObject ?: buildJsonObject { }
+                                val fcId = fcObj["id"]?.jsonPrimitive?.content
+                                calls.add(FunctionCallPart(id = fcId, name = fcName, args = fcArgs))
+                            }
+                            collectedRawParts.add(part)
+                        } else if (part["thoughtSignature"] != null && !isThought) {
+                            // حفظ أي توقيع تفكير يظهر مع الجزء
+                            collectedRawParts.add(part)
+                        }
+                    }
+
+                    val now = System.currentTimeMillis()
+                    if (now - lastUiEmitMs >= 55L) {
+                        lastUiEmitMs = now
+                        onStreamProgress(thoughtsBuilder.toString(), answerBuilder.toString())
+                    }
+                }
+
+                val chunks = candidate["groundingMetadata"]?.jsonObject?.get("groundingChunks")?.jsonArray
+                if (chunks != null) {
+                    for (chunk in chunks) {
+                        val web = chunk.jsonObject["web"]?.jsonObject ?: continue
+                        val uri = web["uri"]?.jsonPrimitive?.content ?: continue
+                        val title = web["title"]?.jsonPrimitive?.content ?: uri
+                        sources.add(GroundingSource(title = title, uri = uri))
+                    }
+                }
+            }
+        }
+
+        // إطلاق آخر تحديث لضمان وصول النص كاملاً للواجهة
+        onStreamProgress(thoughtsBuilder.toString(), answerBuilder.toString())
+
+        // تجميع الأجزاء الخام بدقة لإرسالها في الدور التالي مع الحفاظ على thoughtSignature
+        val finalRawParts = mutableListOf<JsonObject>()
+        val finalAnswer = answerBuilder.toString().trim()
+        if (finalAnswer.isNotEmpty() && collectedRawParts.none { it["text"] != null }) {
+            finalRawParts.add(buildJsonObject { put("text", finalAnswer) })
+        }
+        finalRawParts.addAll(collectedRawParts)
+
+        return GeminiGenerationResult(
+            text = finalAnswer,
+            thoughtsText = thoughtsBuilder.toString().trim().takeIf { it.isNotEmpty() },
+            functionCalls = calls,
+            groundingSources = sources.distinctBy { it.uri },
+            rawModelPartsJson = JsonArray(finalRawParts).toString(),
+            usedKeyLabel = usedKeyLabel
+        )
     }
 
     private fun buildGenerateContentPayload(
@@ -333,14 +460,10 @@ class GeminiApiClient(
             if (hasFunctions || includeGoogleSearch) {
                 put("tools", buildJsonArray {
                     if (hasFunctions) {
-                        add(buildJsonObject {
-                            put("functionDeclarations", functionDeclarations!!)
-                        })
+                        add(buildJsonObject { put("functionDeclarations", functionDeclarations!!) })
                     }
                     if (includeGoogleSearch) {
-                        add(buildJsonObject {
-                            put("google_search", buildJsonObject { })
-                        })
+                        add(buildJsonObject { put("google_search", buildJsonObject { }) })
                     }
                 })
                 if (hasFunctions && includeGoogleSearch) {
@@ -385,7 +508,6 @@ class GeminiApiClient(
                             })
                         }
                         ThinkingSupportType.NONE -> {
-                            // النماذج غير الداعمة للتفكير لا يُرسل لها thinkingConfig
                         }
                     }
                 }
@@ -402,8 +524,7 @@ class GeminiApiClient(
         }
 
         val candidate = candidates[0].jsonObject
-        val contentObj = candidate["content"]?.jsonObject
-        val partsArray = contentObj?.get("parts")?.jsonArray ?: JsonArray(emptyList())
+        val partsArray = candidate["content"]?.jsonObject?.get("parts")?.jsonArray ?: JsonArray(emptyList())
 
         val answerBuilder = StringBuilder()
         val thoughtsBuilder = StringBuilder()
@@ -414,15 +535,8 @@ class GeminiApiClient(
             val isThought = part["thought"]?.jsonPrimitive?.booleanOrNull == true
             val textVal = part["text"]?.jsonPrimitive?.content
             if (!textVal.isNullOrEmpty()) {
-                if (isThought) {
-                    if (thoughtsBuilder.isNotEmpty()) thoughtsBuilder.append("\n")
-                    thoughtsBuilder.append(textVal)
-                } else {
-                    if (answerBuilder.isNotEmpty()) answerBuilder.append("\n")
-                    answerBuilder.append(textVal)
-                }
+                if (isThought) thoughtsBuilder.append(textVal) else answerBuilder.append(textVal)
             }
-
             val fcObj = part["functionCall"]?.jsonObject
             if (fcObj != null) {
                 val fcName = fcObj["name"]?.jsonPrimitive?.content ?: continue
@@ -433,8 +547,7 @@ class GeminiApiClient(
         }
 
         val sources = mutableListOf<GroundingSource>()
-        val groundingMeta = candidate["groundingMetadata"]?.jsonObject
-        val chunks = groundingMeta?.get("groundingChunks")?.jsonArray
+        val chunks = candidate["groundingMetadata"]?.jsonObject?.get("groundingChunks")?.jsonArray
         if (chunks != null) {
             for (chunk in chunks) {
                 val web = chunk.jsonObject["web"]?.jsonObject ?: continue
@@ -454,10 +567,6 @@ class GeminiApiClient(
         )
     }
 
-    /**
-     * بحث ويب ذكي يعمل عبر Gemini Search Grounding أولاً، وإذا كان المفتاح مجانياً
-     * يتحول تلقائياً لمحرك بحث مباشر عبر الويب (DuckDuckGo / Google News RSS) لضمان عمل الإنترنت دائماً!
-     */
     suspend fun groundedWebSearch(query: String, preferredModelId: String): Result<Pair<String, List<GroundingSource>>> =
         withContext(Dispatchers.IO) {
             val candidates = listOf(
@@ -480,13 +589,11 @@ class GeminiApiClient(
                             })
                         })
                         put("tools", buildJsonArray {
-                            add(buildJsonObject {
-                                put("google_search", buildJsonObject { })
-                            })
+                            add(buildJsonObject { put("google_search", buildJsonObject { }) })
                         })
                     }
                     val request = Request.Builder()
-                        .url("$BASE_URL/models/$m:generateContent")
+                        .url("${baseUrl()}/models/$m:generateContent")
                         .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
                         .addHeader("x-goog-api-key", apiKey.apiKey)
                         .build()
@@ -501,7 +608,6 @@ class GeminiApiClient(
                 if (res.isSuccess) return@withContext res
             }
 
-            // احتياط بحث الويب المباشر المجاني بالكامل
             directWebSearchFallback(query)
         }
 
@@ -510,7 +616,6 @@ class GeminiApiClient(
         val collectedSources = mutableListOf<GroundingSource>()
         val summaryBuilder = StringBuilder()
 
-        // 1) محاولة DuckDuckGo Lite/HTML
         try {
             val req = Request.Builder()
                 .url("https://html.duckduckgo.com/html/?q=$encoded")
@@ -539,7 +644,6 @@ class GeminiApiClient(
         } catch (_: Exception) {
         }
 
-        // 2) إضافة نتائج Google News RSS إذا كان الاستعلام إخبارياً أو كانت النتائج قليلة
         if (collectedSources.isEmpty()) {
             try {
                 val rssReq = Request.Builder()
@@ -602,7 +706,7 @@ class GeminiApiClient(
                     }
 
                     val request = Request.Builder()
-                        .url("$BASE_URL/models/${imgModel.removePrefix("models/")}:generateContent")
+                        .url("${baseUrl()}/models/${imgModel.removePrefix("models/")}:generateContent")
                         .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
                         .addHeader("x-goog-api-key", apiKey.apiKey)
                         .build()
@@ -633,58 +737,75 @@ class GeminiApiClient(
             Result.failure(lastError ?: Exception("تعذر توليد الصورة عبر النماذج المتوفرة"))
         }
 
-    suspend fun attachmentToPartJson(item: AttachmentItem, apiKeyForLargeUpload: String?): JsonObject =
-        withContext(Dispatchers.IO) {
-            val file = File(item.localPath)
-            if (!file.exists()) {
-                return@withContext buildJsonObject {
-                    put("text", "[ملف مرفق غير متوفر محلياً: ${item.displayName}]")
-                }
+    suspend fun attachmentToPartJson(
+        item: AttachmentItem,
+        apiKeyForLargeUpload: String?,
+        skipHeavyMedia: Boolean = false,
+        onUploadProgress: ((String, String) -> Unit)? = null
+    ): JsonObject = withContext(Dispatchers.IO) {
+        val file = File(item.localPath)
+        if (!file.exists()) {
+            return@withContext buildJsonObject {
+                put("text", "[ملف مرفق: ${item.displayName}]")
             }
+        }
 
-            if (item.geminiFileUri != null) {
+        if (skipHeavyMedia && item.isImage) {
+            return@withContext buildJsonObject {
+                put("text", "[صورة سابقة تم تحليلها: ${item.displayName}]")
+            }
+        }
+
+        if (item.geminiFileUri != null) {
+            onUploadProgress?.invoke(item.id, "تم")
+            return@withContext buildJsonObject {
+                put("fileData", buildJsonObject {
+                    put("mimeType", item.mimeType)
+                    put("fileUri", item.geminiFileUri)
+                })
+            }
+        }
+
+        if (file.length() <= INLINE_FILE_LIMIT_BYTES) {
+            onUploadProgress?.invoke(item.id, "جاري الإرسال...")
+            val bytes = file.readBytes()
+            val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+            onUploadProgress?.invoke(item.id, "تم")
+            return@withContext buildJsonObject {
+                put("inlineData", buildJsonObject {
+                    put("mimeType", item.mimeType)
+                    put("data", b64)
+                })
+            }
+        }
+
+        if (apiKeyForLargeUpload != null) {
+            onUploadProgress?.invoke(item.id, "جاري الرفع لـ Gemini...")
+            val uploadedUri = uploadFileResumable(file, item.mimeType, item.displayName, apiKeyForLargeUpload)
+            if (uploadedUri != null) {
+                onUploadProgress?.invoke(item.id, "تم")
                 return@withContext buildJsonObject {
                     put("fileData", buildJsonObject {
                         put("mimeType", item.mimeType)
-                        put("fileUri", item.geminiFileUri)
+                        put("fileUri", uploadedUri)
                     })
                 }
-            }
-
-            if (file.length() <= INLINE_FILE_LIMIT_BYTES) {
-                val bytes = file.readBytes()
-                val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
-                return@withContext buildJsonObject {
-                    put("inlineData", buildJsonObject {
-                        put("mimeType", item.mimeType)
-                        put("data", b64)
-                    })
-                }
-            }
-
-            if (apiKeyForLargeUpload != null) {
-                val uploadedUri = uploadFileResumable(file, item.mimeType, item.displayName, apiKeyForLargeUpload)
-                if (uploadedUri != null) {
-                    return@withContext buildJsonObject {
-                        put("fileData", buildJsonObject {
-                            put("mimeType", item.mimeType)
-                            put("fileUri", uploadedUri)
-                        })
-                    }
-                }
-            }
-
-            if (item.mimeType.startsWith("text/") || item.mimeType.contains("json")) {
-                val textSnippet = file.readText().take(40_000)
-                return@withContext buildJsonObject {
-                    put("text", "محتوى الملف (${item.displayName}):\n$textSnippet")
-                }
-            }
-
-            buildJsonObject {
-                put("text", "[ملف كبير جداً لم يتم رفعه: ${item.displayName}]")
             }
         }
+
+        if (item.mimeType.startsWith("text/") || item.mimeType.contains("json") || item.mimeType.contains("html")) {
+            val textSnippet = file.readText().take(120_000)
+            onUploadProgress?.invoke(item.id, "تم")
+            return@withContext buildJsonObject {
+                put("text", "محتوى الملف (${item.displayName}):\n$textSnippet")
+            }
+        }
+
+        onUploadProgress?.invoke(item.id, "تعذر الرفع")
+        buildJsonObject {
+            put("text", "[ملف كبير جداً: ${item.displayName}]")
+        }
+    }
 
     private suspend fun uploadFileResumable(
         file: File,
@@ -697,7 +818,7 @@ class GeminiApiClient(
         }.toString()
 
         val startReq = Request.Builder()
-            .url(UPLOAD_URL)
+            .url(uploadUrl())
             .post(startMetadata.toRequestBody("application/json; charset=utf-8".toMediaType()))
             .addHeader("x-goog-api-key", apiKey)
             .addHeader("X-Goog-Upload-Protocol", "resumable")
@@ -729,11 +850,11 @@ class GeminiApiClient(
         var state = fileObj["state"]?.jsonPrimitive?.content ?: "ACTIVE"
 
         var polls = 0
-        while (state == "PROCESSING" && polls < 15) {
-            delay(1500L)
+        while (state == "PROCESSING" && polls < 20) {
+            delay(1200L)
             polls++
             val checkReq = Request.Builder()
-                .url("$BASE_URL/$name")
+                .url("${baseUrl()}/$name")
                 .get()
                 .addHeader("x-goog-api-key", apiKey)
                 .build()
@@ -765,7 +886,7 @@ class GeminiApiClient(
                     .replace(Regex("<[^>]+>"), " ")
                     .replace(Regex("\\s+"), " ")
                     .trim()
-                Result.success(stripped.take(15_000))
+                Result.success(stripped.take(20_000))
             }
         } catch (e: Exception) {
             Result.failure(e)
@@ -800,14 +921,35 @@ class GeminiApiClient(
             }
         }
 
+    /**
+     * يحوّل كامل تاريخ المحادثة ضمن ميزانية التوكن المحددة (حتى 1,000,000 توكن)
+     * مع استبعاد الصور القديمة فقط عند تكدسها حفاظاً على سرعة الشبكة الضعيفة
+     */
     suspend fun convertHistoryToContents(
         history: List<ChatMessageEntity>,
         currentApiKey: String?,
-        maxTurns: Int = 36
+        contextTokenLimit: Int = 1_000_000,
+        onUploadProgress: ((String, String) -> Unit)? = null
     ): JsonArray {
-        val windowed = if (history.size > maxTurns) history.takeLast(maxTurns) else history
+        val safeBudget = contextTokenLimit.coerceIn(4_096, 2_000_000)
+        var usedEstimatedTokens = 0
+        val selectedReversed = mutableListOf<ChatMessageEntity>()
+
+        for (i in history.indices.reversed()) {
+            val msg = history[i]
+            val msgTokens = (msg.text.length / 3) + 64
+            if (selectedReversed.isNotEmpty() && usedEstimatedTokens + msgTokens > safeBudget) {
+                break
+            }
+            usedEstimatedTokens += msgTokens
+            selectedReversed.add(msg)
+        }
+
+        val ordered = selectedReversed.asReversed()
+        val keepImagesFromIndex = (ordered.size - 3).coerceAtLeast(0)
+
         return buildJsonArray {
-            for (msg in windowed) {
+            ordered.forEachIndexed { idx, msg ->
                 if (msg.role == "model" && !msg.rawModelPartsJson.isNullOrBlank()) {
                     try {
                         val rawParts = json.parseToJsonElement(msg.rawModelPartsJson).jsonArray
@@ -817,7 +959,7 @@ class GeminiApiClient(
                                 put("role", "model")
                                 put("parts", JsonArray(nonFunctionParts))
                             })
-                            continue
+                            return@forEachIndexed
                         }
                     } catch (_: Exception) {
                     }
@@ -829,8 +971,16 @@ class GeminiApiClient(
                 } catch (_: Exception) {
                     emptyList()
                 }
+                val isRecentTurn = idx >= keepImagesFromIndex
                 for (att in attachments) {
-                    partsList.add(attachmentToPartJson(att, currentApiKey))
+                    partsList.add(
+                        attachmentToPartJson(
+                            item = att,
+                            apiKeyForLargeUpload = currentApiKey,
+                            skipHeavyMedia = !isRecentTurn,
+                            onUploadProgress = if (idx == ordered.lastIndex) onUploadProgress else null
+                        )
+                    )
                 }
                 if (msg.text.isNotBlank()) {
                     partsList.add(buildJsonObject { put("text", msg.text) })
