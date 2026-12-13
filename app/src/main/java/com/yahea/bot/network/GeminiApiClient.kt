@@ -36,6 +36,7 @@ import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.File
 import java.io.FileOutputStream
+import java.net.URLEncoder
 
 data class FunctionCallPart(
     val id: String?,
@@ -67,7 +68,7 @@ class GeminiApiClient(
     companion object {
         private const val BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
         private const val UPLOAD_URL = "https://generativelanguage.googleapis.com/upload/v1beta/files"
-        private const val INLINE_FILE_LIMIT_BYTES = 8L * 1024L * 1024L // 8 MB
+        private const val INLINE_FILE_LIMIT_BYTES = 8L * 1024L * 1024L
     }
 
     suspend fun fetchAvailableModels(): Result<List<GeminiModelEntity>> = withContext(Dispatchers.IO) {
@@ -147,8 +148,13 @@ class GeminiApiClient(
                 pageToken = root["nextPageToken"]?.jsonPrimitive?.content
             } while (!pageToken.isNullOrBlank() && safetyPages < 10)
 
+            // ترتيب ذكي يضع النماذج المتوفرة مجاناً والحديثة في المقدمة
             val sorted = collected.sortedWith(
-                compareByDescending<GeminiModelEntity> { it.modelId.contains("gemini-4") }
+                compareByDescending<GeminiModelEntity> { it.modelId == "gemini-3.8-flash" }
+                    .thenByDescending { it.modelId == "gemini-4-hydrogen" }
+                    .thenByDescending { it.modelId.contains("3.6-flash") || it.modelId.contains("3.5-flash") }
+                    .thenByDescending { it.modelId.contains("flash") && !it.modelId.contains("image") && !it.modelId.contains("tts") }
+                    .thenByDescending { it.modelId.contains("gemini-4") }
                     .thenByDescending { it.modelId.contains("gemini-3") }
                     .thenByDescending { it.modelId.contains("gemini-2.5") }
                     .thenBy { it.displayName }
@@ -190,21 +196,26 @@ class GeminiApiClient(
     ): Result<GeminiGenerationResult> = withContext(Dispatchers.IO) {
         val cleanModelId = bot.modelId.removePrefix("models/")
         val modelMeta = modelDao.getById(cleanModelId)
-
-        var useServerSearch = enableNativeSearch
-        var downgradeThinkingOnce = false
+        val isGemma = cleanModelId.lowercase().contains("gemma")
 
         runWithKeyFailover(modelId = cleanModelId) { apiKey ->
-            var last400Exception: GeminiApiException? = null
-            for (attempt in 0..2) {
+            var useServerSearch = enableNativeSearch &&
+                !isGemma &&
+                !keyManager.isNativeSearchKnownUnsupported(apiKey.id)
+            var downgradeThinkingOnce = false
+            var stripToolsForGemma = isGemma
+            var lastException: GeminiApiException? = null
+
+            for (attempt in 0..3) {
                 val payload = buildGenerateContentPayload(
                     bot = bot,
                     modelMeta = modelMeta,
                     contents = contents,
-                    functionDeclarations = functionDeclarations,
+                    functionDeclarations = if (stripToolsForGemma) null else functionDeclarations,
                     includeGoogleSearch = useServerSearch,
                     downgradeThinking = downgradeThinkingOnce,
-                    systemInstructionText = systemInstructionText
+                    systemInstructionText = systemInstructionText,
+                    isGemmaModel = isGemma
                 )
 
                 val body = payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
@@ -224,18 +235,31 @@ class GeminiApiClient(
                 }
 
                 val lower = responseStr.lowercase()
-                if (httpCode == 400) {
-                    if (useServerSearch && (
-                            lower.contains("include_server_side_tool_invocations") ||
-                                lower.contains("multiple tools") ||
-                                lower.contains("search tool") ||
-                                lower.contains("built-in")
-                            )
-                    ) {
+
+                // مهم جداً: في الباقة المجانية من Gemini 3 و 4، إرسال google_search يردّ بـ 429 أو 400!
+                // نُعيد المحاولة فوراً على نفس المفتاح بدون google_search المدمج ونعتمد على أداة web_search بدلاً منه
+                if (useServerSearch && (httpCode == 400 || httpCode == 429)) {
+                    val isBareSearchQuota429 = httpCode == 429 &&
+                        !lower.contains("perminute") &&
+                        !lower.contains("per_minute") &&
+                        !lower.contains("requestsperday")
+                    val isSearch400 = httpCode == 400 && (
+                        lower.contains("include_server_side_tool_invocations") ||
+                            lower.contains("multiple tools") ||
+                            lower.contains("search tool") ||
+                            lower.contains("google_search") ||
+                            lower.contains("built-in")
+                        )
+
+                    if (isBareSearchQuota429 || isSearch400) {
                         useServerSearch = false
-                        last400Exception = GeminiApiException(httpCode, responseStr)
+                        keyManager.markNativeSearchUnsupported(apiKey.id)
+                        lastException = GeminiApiException(httpCode, responseStr)
                         continue
                     }
+                }
+
+                if (httpCode == 400) {
                     if (!downgradeThinkingOnce && (
                             lower.contains("thinking") ||
                                 lower.contains("thinkinglevel") ||
@@ -243,13 +267,24 @@ class GeminiApiClient(
                             )
                     ) {
                         downgradeThinkingOnce = true
-                        last400Exception = GeminiApiException(httpCode, responseStr)
+                        lastException = GeminiApiException(httpCode, responseStr)
+                        continue
+                    }
+                    if (!stripToolsForGemma && (
+                            lower.contains("function calling") ||
+                                lower.contains("tools") ||
+                                lower.contains("developer instruction")
+                            )
+                    ) {
+                        stripToolsForGemma = true
+                        lastException = GeminiApiException(httpCode, responseStr)
                         continue
                     }
                 }
+
                 throw GeminiApiException(httpCode, responseStr)
             }
-            throw (last400Exception ?: GeminiApiException(400, "Bad Request"))
+            throw (lastException ?: GeminiApiException(400, "Bad Request"))
         }
     }
 
@@ -260,7 +295,8 @@ class GeminiApiClient(
         functionDeclarations: JsonArray?,
         includeGoogleSearch: Boolean,
         downgradeThinking: Boolean,
-        systemInstructionText: String
+        systemInstructionText: String,
+        isGemmaModel: Boolean
     ): JsonObject {
         val cleanModelId = bot.modelId.removePrefix("models/")
         val spec = ModelCapabilityResolver.resolveThinkingSpec(
@@ -268,8 +304,22 @@ class GeminiApiClient(
             supportsThinkingFromApi = modelMeta?.supportsThinking
         )
 
+        val effectiveContents = if (isGemmaModel && systemInstructionText.isNotBlank() && contents.isNotEmpty()) {
+            val list = contents.toMutableList()
+            val firstObj = list[0].jsonObject
+            val firstParts = firstObj["parts"]?.jsonArray?.toMutableList() ?: mutableListOf()
+            firstParts.add(0, buildJsonObject { put("text", "[تعليمات النظام]\n$systemInstructionText\n") })
+            list[0] = buildJsonObject {
+                put("role", firstObj["role"]?.jsonPrimitive?.content ?: "user")
+                put("parts", JsonArray(firstParts))
+            }
+            JsonArray(list)
+        } else {
+            contents
+        }
+
         return buildJsonObject {
-            if (systemInstructionText.isNotBlank()) {
+            if (!isGemmaModel && systemInstructionText.isNotBlank()) {
                 put("systemInstruction", buildJsonObject {
                     put("parts", buildJsonArray {
                         add(buildJsonObject { put("text", systemInstructionText) })
@@ -277,7 +327,7 @@ class GeminiApiClient(
                 })
             }
 
-            put("contents", contents)
+            put("contents", effectiveContents)
 
             val hasFunctions = functionDeclarations != null && functionDeclarations.isNotEmpty()
             if (hasFunctions || includeGoogleSearch) {
@@ -309,7 +359,7 @@ class GeminiApiClient(
                     put("temperature", bot.temperature.coerceIn(0f, maxTemp))
                 }
 
-                if (!downgradeThinking) {
+                if (!downgradeThinking && !isGemmaModel) {
                     when (spec.type) {
                         ThinkingSupportType.LEVEL -> {
                             val selected = ThinkingLevelOption.fromApi(bot.thinkingLevel)
@@ -335,7 +385,7 @@ class GeminiApiClient(
                             })
                         }
                         ThinkingSupportType.NONE -> {
-                            // لا يتم إرسال thinkingConfig أبداً للنماذج غير الداعمة للتفكير
+                            // النماذج غير الداعمة للتفكير لا يُرسل لها thinkingConfig
                         }
                     }
                 }
@@ -404,42 +454,121 @@ class GeminiApiClient(
         )
     }
 
+    /**
+     * بحث ويب ذكي يعمل عبر Gemini Search Grounding أولاً، وإذا كان المفتاح مجانياً
+     * يتحول تلقائياً لمحرك بحث مباشر عبر الويب (DuckDuckGo / Google News RSS) لضمان عمل الإنترنت دائماً!
+     */
     suspend fun groundedWebSearch(query: String, preferredModelId: String): Result<Pair<String, List<GroundingSource>>> =
         withContext(Dispatchers.IO) {
-            val searchModel = preferredModelId.removePrefix("models/")
-                .takeIf { it.contains("flash") || it.contains("hydrogen") || it.contains("gemini-3") || it.contains("gemini-4") }
-                ?: "gemini-3.8-flash"
+            val candidates = listOf(
+                preferredModelId.removePrefix("models/"),
+                "gemini-2.5-flash-lite"
+            ).distinct()
 
-            runWithKeyFailover(modelId = searchModel) { apiKey ->
-                val payload = buildJsonObject {
-                    put("contents", buildJsonArray {
-                        add(buildJsonObject {
-                            put("role", "user")
-                            put("parts", buildJsonArray {
-                                add(buildJsonObject { put("text", query) })
+            for (m in candidates) {
+                val res = runWithKeyFailover(modelId = m) { apiKey ->
+                    if (keyManager.isNativeSearchKnownUnsupported(apiKey.id)) {
+                        throw GeminiApiException(429, "Native search unavailable on free tier")
+                    }
+                    val payload = buildJsonObject {
+                        put("contents", buildJsonArray {
+                            add(buildJsonObject {
+                                put("role", "user")
+                                put("parts", buildJsonArray {
+                                    add(buildJsonObject { put("text", query) })
+                                })
                             })
                         })
-                    })
-                    put("tools", buildJsonArray {
-                        add(buildJsonObject {
-                            put("google_search", buildJsonObject { })
+                        put("tools", buildJsonArray {
+                            add(buildJsonObject {
+                                put("google_search", buildJsonObject { })
+                            })
                         })
-                    })
-                }
-                val request = Request.Builder()
-                    .url("$BASE_URL/models/$searchModel:generateContent")
-                    .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
-                    .addHeader("x-goog-api-key", apiKey.apiKey)
-                    .build()
+                    }
+                    val request = Request.Builder()
+                        .url("$BASE_URL/models/$m:generateContent")
+                        .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                        .addHeader("x-goog-api-key", apiKey.apiKey)
+                        .build()
 
-                val (httpCode, isSuccess, bodyStr) = okHttp.newCall(request).execute().use { resp ->
-                    Triple(resp.code, resp.isSuccessful, resp.body?.string().orEmpty())
+                    val (httpCode, isSuccess, bodyStr) = okHttp.newCall(request).execute().use { resp ->
+                        Triple(resp.code, resp.isSuccessful, resp.body?.string().orEmpty())
+                    }
+                    if (!isSuccess) throw GeminiApiException(httpCode, bodyStr)
+                    val parsed = parseGenerateResponse(bodyStr, apiKey.label)
+                    parsed.text to parsed.groundingSources
                 }
-                if (!isSuccess) throw GeminiApiException(httpCode, bodyStr)
-                val parsed = parseGenerateResponse(bodyStr, apiKey.label)
-                parsed.text to parsed.groundingSources
+                if (res.isSuccess) return@withContext res
+            }
+
+            // احتياط بحث الويب المباشر المجاني بالكامل
+            directWebSearchFallback(query)
+        }
+
+    private fun directWebSearchFallback(query: String): Result<Pair<String, List<GroundingSource>>> {
+        val encoded = URLEncoder.encode(query, "UTF-8")
+        val collectedSources = mutableListOf<GroundingSource>()
+        val summaryBuilder = StringBuilder()
+
+        // 1) محاولة DuckDuckGo Lite/HTML
+        try {
+            val req = Request.Builder()
+                .url("https://html.duckduckgo.com/html/?q=$encoded")
+                .get()
+                .addHeader("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36")
+                .build()
+            val html = okHttp.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) resp.body?.string().orEmpty() else ""
+            }
+            if (html.isNotBlank()) {
+                val linkRegex = Regex("<a[^>]*class=\"result__a\"[^>]*href=\"([^\"]+)\"[^>]*>([\\s\\S]*?)</a>")
+                val snippetRegex = Regex("<a[^>]*class=\"result__snippet\"[^>]*>([\\s\\S]*?)</a>")
+                val links = linkRegex.findAll(html).toList()
+                val snippets = snippetRegex.findAll(html).toList()
+                for (i in 0 until minOf(links.size, 6)) {
+                    val rawUrl = links[i].groupValues[1].replace("&amp;", "&")
+                    val cleanTitle = links[i].groupValues[2].replace(Regex("<[^>]+>"), "").trim()
+                    val cleanSnippet = snippets.getOrNull(i)?.groupValues?.get(1)
+                        ?.replace(Regex("<[^>]+>"), "")?.trim().orEmpty()
+                    if (cleanTitle.isNotEmpty() && rawUrl.startsWith("http")) {
+                        collectedSources.add(GroundingSource(cleanTitle, rawUrl))
+                        summaryBuilder.append("• $cleanTitle\n  $cleanSnippet\n  $rawUrl\n\n")
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+
+        // 2) إضافة نتائج Google News RSS إذا كان الاستعلام إخبارياً أو كانت النتائج قليلة
+        if (collectedSources.isEmpty()) {
+            try {
+                val rssReq = Request.Builder()
+                    .url("https://news.google.com/rss/search?q=$encoded&hl=ar&gl=EG&ceid=EG:ar")
+                    .get()
+                    .addHeader("User-Agent", "Mozilla/5.0")
+                    .build()
+                val xml = okHttp.newCall(rssReq).execute().use { resp ->
+                    if (resp.isSuccessful) resp.body?.string().orEmpty() else ""
+                }
+                val itemRegex = Regex("<item>[\\s\\S]*?<title>([\\s\\S]*?)</title>[\\s\\S]*?<link>([\\s\\S]*?)</link>[\\s\\S]*?</item>")
+                for (m in itemRegex.findAll(xml).take(6)) {
+                    val title = m.groupValues[1].replace("<![CDATA[", "").replace("]]>", "").trim()
+                    val link = m.groupValues[2].trim()
+                    if (title.isNotEmpty() && link.startsWith("http")) {
+                        collectedSources.add(GroundingSource(title, link))
+                        summaryBuilder.append("• $title\n  $link\n\n")
+                    }
+                }
+            } catch (_: Exception) {
             }
         }
+
+        return if (summaryBuilder.isNotEmpty()) {
+            Result.success(summaryBuilder.toString().trim() to collectedSources)
+        } else {
+            Result.failure(Exception("لم يتم العثور على نتائج ويب مباشرة لهذا الاستعلام."))
+        }
+    }
 
     suspend fun generateImageToFile(prompt: String, outputFile: File): Result<File> =
         withContext(Dispatchers.IO) {
@@ -770,8 +899,31 @@ class GeminiApiClient(
             }
         }
 
-        return Result.failure(
-            lastException ?: IllegalStateException("نفدت حصة جميع المفاتيح المتوفرة ($allKeysCount) لهذا النموذج حالياً.")
-        )
+        val friendlyErr = formatFriendlyApiError(modelId, lastException, allKeysCount)
+        return Result.failure(IllegalStateException(friendlyErr))
+    }
+
+    private fun formatFriendlyApiError(modelId: String, lastException: Exception?, keysCount: Int): String {
+        val raw = lastException?.message.orEmpty()
+        val apiMsg = try {
+            json.parseToJsonElement(raw).jsonObject["error"]?.jsonObject?.get("message")?.jsonPrimitive?.content
+        } catch (_: Exception) {
+            null
+        } ?: raw
+
+        val lower = raw.lowercase()
+        val cleanModel = modelId.removePrefix("models/")
+
+        return when {
+            lastException is GeminiApiException && lastException.httpCode == 429 &&
+                (lower.contains("limit: 0") || (!lower.contains("perminute") && !lower.contains("requestsperday"))) -> {
+                "النموذج ($cleanModel) غير متاح على الباقة المجانية لمفاتيحك الـ $keysCount (أو حصته 0 على هذه المفاتيح).\n" +
+                    "اختر نموذجاً مجانياً مثل: gemini-3.8-flash أو gemini-4-hydrogen أو gemini-3.6-flash أو gemini-3.5-flash-lite."
+            }
+            lastException is GeminiApiException && lastException.httpCode == 429 -> {
+                "استنفدت جميع المفاتيح ($keysCount) حد السرعة أو الحصة اليومية لنموذج ($cleanModel).\nالتفاصيل: $apiMsg"
+            }
+            else -> apiMsg.ifBlank { "تعذر الاتصال بـ Gemini عبر جميع المفاتيح ($keysCount)." }
+        }
     }
 }
