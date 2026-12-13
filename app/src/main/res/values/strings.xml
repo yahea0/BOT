@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Monolith BOT</string>
+    <string name="accessibility_service_label">Monolith BOT • التحكم الذكي بالشاشة</string>
+    <string name="accessibility_service_description">يمنح المساعد الذكي القدرة على رؤية الشاشة لحظياً والنقر والسحب والكتابة وفتح التطبيقات لتنفيذ مهامك مباشرة مثل الإنسان.</string>
+</resources>
