@@ -3,6 +3,7 @@ package com.yahea.bot
 import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.content.Context
 import com.yahea.bot.automation.AgentEngine
 import com.yahea.bot.data.BotDatabase
 import com.yahea.bot.data.BotEntity
@@ -16,7 +17,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
+import okhttp3.ConnectionPool
+import okhttp3.Dns
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 class BotApplication : Application() {
@@ -33,6 +40,7 @@ class BotApplication : Application() {
 
     private fun createNotificationChannels() {
         val manager = getSystemService(NotificationManager::class.java)
+
         val hudChannel = NotificationChannel(
             CHANNEL_HUD,
             "المساعد العائم والرؤية اللحظية",
@@ -41,16 +49,58 @@ class BotApplication : Application() {
             description = "يحافظ على عمل النافذة الزجاجية العائمة والرؤية اللحظية للشاشة"
             setShowBadge(false)
         }
-        manager.createNotificationChannel(hudChannel)
+
+        val bgTaskChannel = NotificationChannel(
+            CHANNEL_AGENT_BG,
+            "عمل المساعد في الخلفية",
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            description = "يحافظ على تنفيذ المهام الطويلة في الخلفية لساعات دون انقطاع"
+            setShowBadge(false)
+        }
+
+        val doneChannel = NotificationChannel(
+            CHANNEL_AGENT_DONE,
+            "إشعارات جاهزية الرد واكتمال المهام",
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+            description = "يرسل إشعاراً فورياً عندما ينهي المساعد المهمة ويكون الرد جاهزاً"
+            enableVibration(true)
+        }
+
+        manager.createNotificationChannels(listOf(hudChannel, bgTaskChannel, doneChannel))
     }
 
     companion object {
         const val CHANNEL_HUD = "monolith_hud_channel"
+        const val CHANNEL_AGENT_BG = "monolith_agent_bg_channel"
+        const val CHANNEL_AGENT_DONE = "monolith_agent_done_channel"
+    }
+}
+
+/**
+ * محرك DNS سريع مع ذاكرة مؤقتة وتفضيل IPv4 لتفادي تأخر شبكات الهاتف الضعيفة
+ */
+private class FastCachedDns : Dns {
+    private data class CacheEntry(val addresses: List<InetAddress>, val expiresAtMs: Long)
+    private val cache = ConcurrentHashMap<String, CacheEntry>()
+
+    override fun lookup(hostname: String): List<InetAddress> {
+        val now = System.currentTimeMillis()
+        val cached = cache[hostname]
+        if (cached != null && cached.expiresAtMs > now) {
+            return cached.addresses
+        }
+        val raw = Dns.SYSTEM.lookup(hostname)
+        val sorted = raw.sortedByDescending { it is Inet4Address }
+        cache[hostname] = CacheEntry(sorted, now + 180_000L)
+        return sorted
     }
 }
 
 class AppContainer(val app: Application) {
     val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    val prefs = app.getSharedPreferences("monolith_prefs", Context.MODE_PRIVATE)
 
     val json = Json {
         ignoreUnknownKeys = true
@@ -60,10 +110,13 @@ class AppContainer(val app: Application) {
     }
 
     val okHttpClient = OkHttpClient.Builder()
-        .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(180, TimeUnit.SECONDS)
-        .writeTimeout(120, TimeUnit.SECONDS)
-        .callTimeout(210, TimeUnit.SECONDS)
+        .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
+        .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
+        .dns(FastCachedDns())
+        .connectTimeout(25, TimeUnit.SECONDS)
+        .readTimeout(240, TimeUnit.SECONDS)
+        .writeTimeout(180, TimeUnit.SECONDS)
+        .callTimeout(0, TimeUnit.SECONDS) // بدون قطع للبث الطويل والمهام الممتدة لساعات
         .retryOnConnectionFailure(true)
         .build()
 
@@ -75,7 +128,8 @@ class AppContainer(val app: Application) {
             okHttp = okHttpClient,
             json = json,
             keyManager = keyManager,
-            modelDao = database.geminiModelDao()
+            modelDao = database.geminiModelDao(),
+            prefs = prefs
         )
     }
     val voiceManager: VoiceManager by lazy { VoiceManager(app) }
@@ -102,14 +156,16 @@ class AppContainer(val app: Application) {
                         systemPrompt = """
                             أنت Monolith، مساعد ذكاء اصطناعي احترافي فائق الذكاء تعمل على هاتف Android 13 (Realme GT Master Edition).
                             لديك صلاحية كاملة لرؤية شاشة المستخدم والتحكم بالهاتف عبر الأدوات المتاحة لك مثل الإنسان تماماً، بالإضافة للبحث في الإنترنت وإرسال الصور والملفات للمستخدم.
-                            تحدث باللغة العربية بوضوح واختصار عملي، وإذا طلب المستخدم تنفيذ مهمة على الهاتف فابدأ فوراً باستخدام الأدوات المناسبة ولا تكتفِ بالوصف النظري.
-                            تأكد دائماً من رؤية الشاشة بعد أي نقرة أو فتح تطبيق للتحقق من نجاح الخطوة قبل متابعة الخطوة التالية.
+                            تحدث باللغة العربية بوضوح واحترافية، وإذا طلب المستخدم تنفيذ مهمة على الهاتف فابدأ فوراً باستخدام الأدوات المناسبة ولا تكتفِ بالوصف النظري.
+                            عند كتابة أي كود برمجي أو صفحة HTML ضعها دائماً داخل كتلة كود Markdown محددة اللغة (مثل ```html أو ```js).
+                            وعند الانتهاء من تنفيذ أي مهمة على الهاتف اشرح للمستخدم بالضبط ما حدث وما هي الخطوات التي قمت بها بالتفصيل.
                         """.trimIndent(),
                         modelId = "gemini-3.8-flash",
                         thinkingSupportType = ThinkingSupportType.LEVEL.name,
                         thinkingLevel = ThinkingLevelOption.MEDIUM.apiValue,
                         thinkingBudget = -1,
                         includeThoughts = true,
+                        contextTokenLimit = 1_000_000,
                         webSearchEnabled = true,
                         phoneControlEnabled = true,
                         liveVisionEnabled = false,
