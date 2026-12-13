@@ -4,20 +4,17 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
@@ -28,100 +25,69 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
-object MonolithPalette {
+object MonoColors {
     val PureBlack = Color(0xFF000000)
-    val DeepObsidian = Color(0xFF070707)
-    val GlassCarbon = Color(0xFF101010)
-    val GlassSurfaceLow = Color(0x14FFFFFF)
-    val GlassSurfaceMid = Color(0x20FFFFFF)
-    val GlassSurfaceHigh = Color(0x30FFFFFF)
-    val GlassUserBubble = Color(0x28FFFFFF)
-    val GlassModelBubble = Color(0x12FFFFFF)
-
+    val DeepObsidian = Color(0xFF0A0A0A)
+    val GlassSmoke = Color(0xBD101010)
+    val GlassFrostLight = Color(0x24FFFFFF)
+    val GlassFrostMid = Color(0x16FFFFFF)
+    val GlassFrostSubtle = Color(0x0CFFFFFF)
+    val BorderBright = Color(0x52FFFFFF)
+    val BorderSoft = Color(0x28FFFFFF)
+    val BorderHairline = Color(0x18FFFFFF)
     val PureWhite = Color(0xFFFFFFFF)
-    val SilverText = Color(0xFFD0D0D0)
-    val MutedText = Color(0xFF8C8C8C)
-    val SubtleText = Color(0xFF646464)
-
-    val BorderBright = Color(0x5AFFFFFF)
-    val BorderSoft = Color(0x26FFFFFF)
-    val BorderDim = Color(0x16FFFFFF)
-
-    val GlassBorderBrush = Brush.linearGradient(
-        colors = listOf(
-            Color(0x66FFFFFF),
-            Color(0x18FFFFFF),
-            Color(0x3DFFFFFF)
-        )
-    )
+    val WhiteSecondary = Color(0xB8FFFFFF)
+    val WhiteMuted = Color(0x73FFFFFF)
 }
 
-private val MonolithDarkColors = darkColorScheme(
-    primary = MonolithPalette.PureWhite,
-    onPrimary = MonolithPalette.PureBlack,
-    primaryContainer = Color(0x28FFFFFF),
-    onPrimaryContainer = MonolithPalette.PureWhite,
-    secondary = MonolithPalette.SilverText,
-    onSecondary = MonolithPalette.PureBlack,
-    secondaryContainer = Color(0x18FFFFFF),
-    onSecondaryContainer = MonolithPalette.PureWhite,
-    background = MonolithPalette.PureBlack,
-    onBackground = MonolithPalette.PureWhite,
-    surface = MonolithPalette.DeepObsidian,
-    onSurface = MonolithPalette.PureWhite,
+private val MonochromeScheme = darkColorScheme(
+    primary = MonoColors.PureWhite,
+    onPrimary = MonoColors.PureBlack,
+    secondary = MonoColors.WhiteSecondary,
+    onSecondary = MonoColors.PureBlack,
+    background = MonoColors.PureBlack,
+    onBackground = MonoColors.PureWhite,
+    surface = MonoColors.DeepObsidian,
+    onSurface = MonoColors.PureWhite,
     surfaceVariant = Color(0xFF141414),
-    onSurfaceVariant = MonolithPalette.SilverText,
-    outline = MonolithPalette.BorderSoft,
-    outlineVariant = MonolithPalette.BorderDim,
-    error = MonolithPalette.PureWhite,
-    onError = MonolithPalette.PureBlack
+    onSurfaceVariant = MonoColors.WhiteSecondary,
+    outline = MonoColors.BorderSoft
 )
 
 @Composable
 fun MonolithGlassTheme(content: @Composable () -> Unit) {
     MaterialTheme(
-        colorScheme = MonolithDarkColors,
+        colorScheme = MonochromeScheme,
         content = content
     )
 }
 
 @Composable
-fun MonochromeGlassCanvas(
+fun MonolithGlassBackground(
     modifier: Modifier = Modifier,
     content: @Composable BoxScope.() -> Unit
 ) {
     Box(
         modifier = modifier
-            .fillMaxSize()
-            .background(MonolithPalette.PureBlack)
+            .background(MonoColors.PureBlack)
             .drawBehind {
-                // إضاءات زجاجية بيضاء خافتة لإبراز انعكاس الألواح الزجاجية
                 drawCircle(
                     brush = Brush.radialGradient(
                         colors = listOf(Color(0x1EFFFFFF), Color.Transparent),
-                        center = Offset(size.width * 0.15f, size.height * 0.10f),
-                        radius = size.width * 0.78f
+                        center = Offset(size.width * 0.15f, size.height * 0.08f),
+                        radius = size.width * 0.85f
                     ),
-                    center = Offset(size.width * 0.15f, size.height * 0.10f),
-                    radius = size.width * 0.78f
+                    radius = size.width * 0.85f,
+                    center = Offset(size.width * 0.15f, size.height * 0.08f)
                 )
                 drawCircle(
                     brush = Brush.radialGradient(
-                        colors = listOf(Color(0x15FFFFFF), Color.Transparent),
-                        center = Offset(size.width * 0.88f, size.height * 0.48f),
-                        radius = size.width * 0.65f
+                        colors = listOf(Color(0x12FFFFFF), Color.Transparent),
+                        center = Offset(size.width * 0.90f, size.height * 0.85f),
+                        radius = size.width * 0.75f
                     ),
-                    center = Offset(size.width * 0.88f, size.height * 0.48f),
-                    radius = size.width * 0.65f
-                )
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = listOf(Color(0x14FFFFFF), Color.Transparent),
-                        center = Offset(size.width * 0.28f, size.height * 0.88f),
-                        radius = size.width * 0.72f
-                    ),
-                    center = Offset(size.width * 0.28f, size.height * 0.88f),
-                    radius = size.width * 0.72f
+                    radius = size.width * 0.75f,
+                    center = Offset(size.width * 0.90f, size.height * 0.85f)
                 )
             },
         content = content
@@ -129,86 +95,91 @@ fun MonochromeGlassCanvas(
 }
 
 @Composable
-fun GlassCard(
+fun GlassContainer(
     modifier: Modifier = Modifier,
     shape: Shape = RoundedCornerShape(22.dp),
-    fillColor: Color = MonolithPalette.GlassSurfaceLow,
-    borderBrush: Brush = MonolithPalette.GlassBorderBrush,
-    contentPadding: PaddingValues = PaddingValues(14.dp),
+    brightVariant: Boolean = false,
+    padding: Dp = 14.dp,
     onClick: (() -> Unit)? = null,
     content: @Composable BoxScope.() -> Unit
 ) {
-    val glassBg = Brush.verticalGradient(
-        colors = listOf(
-            fillColor.copy(alpha = (fillColor.alpha + 0.05f).coerceAtMost(0.42f)),
-            fillColor.copy(alpha = (fillColor.alpha * 0.65f).coerceAtLeast(0.05f))
+    val fillBrush = if (brightVariant) {
+        Brush.linearGradient(
+            listOf(Color(0x2BFFFFFF), Color(0x12FFFFFF), Color(0x1EFFFFFF))
+        )
+    } else {
+        Brush.linearGradient(
+            listOf(Color(0xE0111111), Color(0xC2090909), Color(0xD90E0E0E))
+        )
+    }
+
+    val borderBrush = Brush.linearGradient(
+        listOf(
+            if (brightVariant) Color(0x6BFFFFFF) else Color(0x47FFFFFF),
+            Color(0x14FFFFFF),
+            Color(0x36FFFFFF)
         )
     )
-    val baseModifier = modifier
-        .clip(shape)
-        .background(glassBg)
-        .border(width = 0.9.dp, brush = borderBrush, shape = shape)
-        .let { m ->
-            if (onClick != null) m.clickable(onClick = onClick) else m
-        }
-        .padding(contentPadding)
 
-    Box(modifier = baseModifier, content = content)
+    val clickMod = if (onClick != null) Modifier.clickable { onClick() } else Modifier
+
+    Box(
+        modifier = modifier
+            .clip(shape)
+            .background(fillBrush, shape)
+            .border(width = 1.dp, brush = borderBrush, shape = shape)
+            .then(clickMod)
+            .padding(padding),
+        content = content
+    )
 }
 
 @Composable
-fun GlassPillButton(
-    modifier: Modifier = Modifier,
-    selected: Boolean = false,
+fun GlassPrimaryButton(
     onClick: () -> Unit,
-    contentPadding: PaddingValues = PaddingValues(horizontal = 14.dp, vertical = 9.dp),
-    content: @Composable BoxScope.() -> Unit
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    contentPadding: PaddingValues = PaddingValues(horizontal = 16.dp, vertical = 11.dp),
+    content: @Composable () -> Unit
 ) {
-    Surface(
-        modifier = modifier.clip(RoundedCornerShape(50)),
-        shape = RoundedCornerShape(50),
-        color = if (selected) MonolithPalette.PureWhite else MonolithPalette.GlassSurfaceMid,
-        contentColor = if (selected) MonolithPalette.PureBlack else MonolithPalette.PureWhite,
-        border = BorderStroke(
-            width = 0.9.dp,
-            color = if (selected) MonolithPalette.PureWhite else MonolithPalette.BorderSoft
+    Button(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = modifier,
+        shape = RoundedCornerShape(16.dp),
+        colors = ButtonDefaults.buttonColors(
+            containerColor = MonoColors.PureWhite,
+            contentColor = MonoColors.PureBlack,
+            disabledContainerColor = Color(0x33FFFFFF),
+            disabledContentColor = Color(0x88FFFFFF)
         ),
-        onClick = onClick
+        contentPadding = contentPadding
     ) {
-        Box(
-            modifier = Modifier.padding(contentPadding),
-            contentAlignment = Alignment.Center,
-            content = content
-        )
+        content()
     }
 }
 
 @Composable
-fun GlassCircleIcon(
-    modifier: Modifier = Modifier,
-    size: Dp = 42.dp,
-    active: Boolean = false,
+fun GlassSecondaryButton(
     onClick: () -> Unit,
-    content: @Composable BoxScope.() -> Unit
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    contentPadding: PaddingValues = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+    content: @Composable () -> Unit
 ) {
-    Box(
-        modifier = modifier
-            .clip(CircleShape)
-            .background(
-                if (active) MonolithPalette.PureWhite else MonolithPalette.GlassSurfaceMid
-            )
-            .border(
-                width = 0.9.dp,
-                color = if (active) MonolithPalette.PureWhite else MonolithPalette.BorderSoft,
-                shape = CircleShape
-            )
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = onClick
-            )
-            .padding(if (size >= 40.dp) 9.dp else 6.dp),
-        contentAlignment = Alignment.Center,
-        content = content
-    )
+    OutlinedButton(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = modifier,
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.dp, MonoColors.BorderBright),
+        colors = ButtonDefaults.outlinedButtonColors(
+            containerColor = MonoColors.GlassFrostSubtle,
+            contentColor = MonoColors.PureWhite,
+            disabledContentColor = MonoColors.WhiteMuted
+        ),
+        contentPadding = contentPadding
+    ) {
+        content()
+    }
 }
