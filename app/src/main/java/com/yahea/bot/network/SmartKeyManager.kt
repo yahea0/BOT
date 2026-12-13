@@ -1,0 +1,247 @@
+package com.yahea.bot.network
+
+import com.yahea.bot.data.ApiKeyDao
+import com.yahea.bot.data.ApiKeyEntity
+import com.yahea.bot.data.KeyStatus
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+
+data class KeyImportResult(
+    val totalParsed: Int,
+    val addedNew: Int,
+    val skippedDuplicates: Int
+)
+
+class SmartKeyManager(
+    private val apiKeyDao: ApiKeyDao
+) {
+    private val selectionMutex = Mutex()
+    private val roundRobinCursor = AtomicInteger(0)
+
+    // تتبع دقيق على مستوى (معرّف المفتاح + اسم النموذج) لأن حصة جيمناي تختلف من نموذج لآخر
+    private val perKeyModelCooldown = ConcurrentHashMap<String, Long>()
+    private val perKeyModelExhausted = ConcurrentHashMap<String, Boolean>()
+
+    fun observeKeys(): Flow<List<ApiKeyEntity>> = apiKeyDao.observeAll()
+
+    suspend fun importBulkKeys(rawInput: String): KeyImportResult {
+        val extracted = extractKeysFromText(rawInput)
+        if (extracted.isEmpty()) return KeyImportResult(0, 0, 0)
+
+        val existingCount = apiKeyDao.getAllOnce().size
+        val entities = extracted.mapIndexed { idx, key ->
+            val shortTail = if (key.length > 6) key.takeLast(6) else key
+            ApiKeyEntity(
+                apiKey = key,
+                label = "Key #${existingCount + idx + 1} (…$shortTail)",
+                status = KeyStatus.ACTIVE.name
+            )
+        }
+        val insertResults = apiKeyDao.insertAllIgnore(entities)
+        val added = insertResults.count { it != -1L }
+        return KeyImportResult(
+            totalParsed = extracted.size,
+            addedNew = added,
+            skippedDuplicates = extracted.size - added
+        )
+    }
+
+    private fun extractKeysFromText(raw: String): List<String> {
+        val googleRegex = Regex("AIza[0-9A-Za-z_\\-]{20,80}")
+        val matched = googleRegex.findAll(raw).map { it.value.trim() }.toMutableList()
+
+        if (matched.isEmpty()) {
+            raw.split('\n', '\r', ',', ';', ' ', '\t')
+                .map { it.trim().trim('"', '\'', '`') }
+                .filter { it.length >= 24 && !it.contains("http") }
+                .forEach { matched.add(it) }
+        }
+        return matched.distinct()
+    }
+
+    /**
+     * اختيار أذكى مفتاح متاح حالياً للنموذج المطلوب مع تدوير الحمل وتجنب المفاتيح المستنفدة أو في استراحة.
+     */
+    suspend fun selectBestKey(
+        modelId: String,
+        excludedKeyIds: Set<Long> = emptySet()
+    ): ApiKeyEntity? = selectionMutex.withLock {
+        val allKeys = apiKeyDao.getAllOnce()
+        if (allKeys.isEmpty()) return null
+
+        val now = System.currentTimeMillis()
+        val normalizedModel = modelId.removePrefix("models/").lowercase()
+
+        // تنشيط المفاتيح التي انتهت مدة استراحتها تلقائياً
+        allKeys.forEach { key ->
+            if (key.status == KeyStatus.COOLDOWN_RPM.name && key.cooldownUntilMs <= now) {
+                apiKeyDao.updateHealth(key.id, KeyStatus.ACTIVE.name, 0L, null)
+            }
+        }
+
+        val candidates = allKeys.filter { key ->
+            if (key.id in excludedKeyIds) return@filter false
+            if (key.status == KeyStatus.INVALID.name) return@filter false
+            val pairKey = "${key.id}::$normalizedModel"
+            if (perKeyModelExhausted[pairKey] == true) return@filter false
+            val modelCd = perKeyModelCooldown[pairKey] ?: 0L
+            if (modelCd > now) return@filter false
+            if (key.status == KeyStatus.EXHAUSTED_RPD.name && key.cooldownUntilMs > now) return@filter false
+            if (key.status == KeyStatus.COOLDOWN_RPM.name && key.cooldownUntilMs > now) return@filter false
+            true
+        }
+
+        if (candidates.isNotEmpty()) {
+            // تفضيل المفاتيح ذات الحالة ACTIVE والأقل استخداماً مؤخراً مع Round-Robin متوازن
+            val activeOnes = candidates.filter { it.status == KeyStatus.ACTIVE.name }
+            val pool = activeOnes.ifEmpty { candidates }
+            val sorted = pool.sortedWith(compareBy<ApiKeyEntity> { it.lastUsedAtMs }.thenBy { it.failCount })
+            val index = Math.floorMod(roundRobinCursor.getAndIncrement(), sorted.size)
+            // اختيار متوازن بين الأقل استخداماً أو التدوير الدائري عند تساوي الاستخدام
+            return if (sorted.first().lastUsedAtMs == 0L) sorted.first() else sorted[index.coerceAtMost(sorted.size - 1)]
+        }
+
+        // إذا كانت كل المفاتيح في استراحة RPM مؤقتة لنفس النموذج، أرجع أقربها للتحرر
+        val cooldownCandidates = allKeys.filter { key ->
+            key.id !in excludedKeyIds &&
+                key.status != KeyStatus.INVALID.name &&
+                perKeyModelExhausted["${key.id}::$normalizedModel"] != true
+        }.minByOrNull { key ->
+            maxOf(
+                key.cooldownUntilMs,
+                perKeyModelCooldown["${key.id}::$normalizedModel"] ?: 0L
+            )
+        }
+
+        return cooldownCandidates
+    }
+
+    suspend fun getShortestCooldownRemainingMs(modelId: String): Long {
+        val allKeys = apiKeyDao.getAllOnce()
+        val now = System.currentTimeMillis()
+        val normalizedModel = modelId.removePrefix("models/").lowercase()
+        val times = allKeys.mapNotNull { key ->
+            if (key.status == KeyStatus.INVALID.name) return@mapNotNull null
+            if (perKeyModelExhausted["${key.id}::$normalizedModel"] == true) return@mapNotNull null
+            val until = maxOf(
+                key.cooldownUntilMs,
+                perKeyModelCooldown["${key.id}::$normalizedModel"] ?: 0L
+            )
+            if (until > now) until - now else 0L
+        }
+        return times.minOrNull() ?: 0L
+    }
+
+    suspend fun markSuccess(keyId: Long, modelId: String) {
+        val normalizedModel = modelId.removePrefix("models/").lowercase()
+        val pairKey = "${keyId}::$normalizedModel"
+        perKeyModelCooldown.remove(pairKey)
+        perKeyModelExhausted.remove(pairKey)
+        apiKeyDao.markSuccess(keyId, System.currentTimeMillis())
+    }
+
+    suspend fun reportError(
+        key: ApiKeyEntity,
+        modelId: String,
+        httpCode: Int,
+        errorBody: String
+    ) {
+        val now = System.currentTimeMillis()
+        val normalizedModel = modelId.removePrefix("models/").lowercase()
+        val pairKey = "${key.id}::$normalizedModel"
+        val lower = errorBody.lowercase()
+
+        apiKeyDao.incrementFailure(key.id, now)
+
+        when {
+            httpCode == 401 ||
+                lower.contains("api_key_invalid") ||
+                lower.contains("api key not valid") ||
+                lower.contains("api key expired") ||
+                (httpCode == 403 && (lower.contains("leaked") || lower.contains("permission_denied") && lower.contains("disabled"))) -> {
+                apiKeyDao.updateHealth(key.id, KeyStatus.INVALID.name, Long.MAX_VALUE, "مفتاح غير صالح أو محظور ($httpCode)")
+            }
+
+            httpCode == 429 || lower.contains("resource_exhausted") || lower.contains("quota") -> {
+                val isDaily = lower.contains("perday") ||
+                    lower.contains("per_day") ||
+                    lower.contains("daily") ||
+                    lower.contains("limit: 0") ||
+                    lower.contains("free_tier") && lower.contains("day")
+
+                if (isDaily) {
+                    perKeyModelExhausted[pairKey] = true
+                    // استراحة 6 ساعات على هذا النموذج أو للغد حتى تتجدد الحصة
+                    val sixHours = 6 * 60 * 60 * 1000L
+                    perKeyModelCooldown[pairKey] = now + sixHours
+                    apiKeyDao.updateHealth(
+                        key.id,
+                        KeyStatus.EXHAUSTED_RPD.name,
+                        now + sixHours,
+                        "نفدت الحصة اليومية على $normalizedModel"
+                    )
+                } else {
+                    val retryMs = extractRetryDelayMs(errorBody) ?: 62_000L
+                    perKeyModelCooldown[pairKey] = now + retryMs
+                    apiKeyDao.updateHealth(
+                        key.id,
+                        KeyStatus.COOLDOWN_RPM.name,
+                        now + retryMs,
+                        "حد السرعة (${retryMs / 1000}ث) على $normalizedModel"
+                    )
+                }
+            }
+
+            httpCode == 403 -> {
+                // غالباً صلاحية النموذج مدفوعة على هذا المشروع
+                val retryMs = 60 * 60 * 1000L
+                perKeyModelCooldown[pairKey] = now + retryMs
+                apiKeyDao.updateHealth(
+                    key.id,
+                    KeyStatus.COOLDOWN_RPM.name,
+                    now + retryMs,
+                    "النموذج غير مفعّل لهذا المفتاح (403)"
+                )
+            }
+
+            httpCode >= 500 -> {
+                val retryMs = 15_000L
+                perKeyModelCooldown[pairKey] = now + retryMs
+            }
+        }
+    }
+
+    private fun extractRetryDelayMs(errorBody: String): Long? {
+        val regex = Regex("\"retryDelay\"\\s*:\\s*\"(\\d+)(?:\\.\\d+)?s\"")
+        val match = regex.find(errorBody) ?: return null
+        val seconds = match.groupValues[1].toLongOrNull() ?: return null
+        return (seconds + 2L).coerceIn(5L, 300L) * 1000L
+    }
+
+    suspend fun resetAllCooldowns() {
+        perKeyModelCooldown.clear()
+        perKeyModelExhausted.clear()
+        apiKeyDao.resetNonInvalidStatuses()
+    }
+
+    suspend fun deleteKey(id: Long) = apiKeyDao.deleteById(id)
+
+    suspend fun deleteInvalidKeys() = apiKeyDao.deleteInvalidKeys()
+
+    suspend fun deleteAllKeys() {
+        perKeyModelCooldown.clear()
+        perKeyModelExhausted.clear()
+        apiKeyDao.deleteAll()
+    }
+
+    suspend fun getAnyValidKey(): ApiKeyEntity? {
+        val all = apiKeyDao.getAllOnce()
+        return all.firstOrNull { it.status == KeyStatus.ACTIVE.name }
+            ?: all.firstOrNull { it.status != KeyStatus.INVALID.name }
+    }
+
+    suspend fun getAllKeysOnce(): List<ApiKeyEntity> = apiKeyDao.getAllOnce()
+}
