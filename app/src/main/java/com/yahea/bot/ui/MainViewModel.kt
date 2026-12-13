@@ -16,7 +16,6 @@ import com.yahea.bot.data.GeminiModelEntity
 import com.yahea.bot.data.ModelCapabilityResolver
 import com.yahea.bot.data.PendingAttachment
 import com.yahea.bot.data.ThinkingLevelOption
-import com.yahea.bot.data.ThinkingSupportType
 import com.yahea.bot.overlay.FloatingHudService
 import com.yahea.bot.utils.FileUtils
 import kotlinx.coroutines.Dispatchers
@@ -181,7 +180,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun deleteBot(botId: String) {
         viewModelScope.launch {
-            val currentList = db.botDao().observeAll()
             db.botDao().deleteById(botId)
             if (db.botDao().getBotCount() == 0) {
                 container.ensureDefaults()
@@ -328,8 +326,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val keys = container.keyManager.getAllKeysOnce()
                 val sem = Semaphore(10)
-                var validCount = 0
-                coroutineScope {
+                val validCount = coroutineScope {
                     val checks = keys.map { key ->
                         async(Dispatchers.IO) {
                             sem.withPermit {
@@ -337,7 +334,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             }
                         }
                     }
-                    validCount = checks.awaitAll().count { it }
+                    checks.awaitAll().count { it }
                 }
                 _toastMessage.value = "نتيجة الفحص: $validCount من أصل ${keys.size} مفتاح يعمل بكفاءة."
             } finally {
