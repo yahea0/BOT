@@ -11,24 +11,10 @@ import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.Locale
 import java.util.UUID
-
-enum class VoicePhase {
-    IDLE,
-    LISTENING,
-    PROCESSING,
-    SPEAKING
-}
-
-data class VoiceUiState(
-    val phase: VoicePhase = VoicePhase.IDLE,
-    val handsFreeCallActive: Boolean = false,
-    val partialTranscript: String = "",
-    val rmsLevel: Float = 0f,
-    val errorHint: String? = null
-)
 
 class VoiceManager(private val context: Context) {
 
@@ -37,12 +23,14 @@ class VoiceManager(private val context: Context) {
     private var tts: TextToSpeech? = null
     private var ttsReady = false
 
-    private val _uiState = MutableStateFlow(VoiceUiState())
-    val uiState = _uiState.asStateFlow()
+    private val _isListening = MutableStateFlow(false)
+    val isListening: StateFlow<Boolean> = _isListening.asStateFlow()
 
-    private var onFinalTranscriptCallback: ((String) -> Unit)? = null
-    private var pendingSpeakAfterInit: Pair<String, (() -> Unit)?>? = null
-    private var activeUtteranceCallback: (() -> Unit)? = null
+    private val _partialText = MutableStateFlow("")
+    val partialText: StateFlow<String> = _partialText.asStateFlow()
+
+    private val _isSpeaking = MutableStateFlow(false)
+    val isSpeaking: StateFlow<Boolean> = _isSpeaking.asStateFlow()
 
     init {
         initTts()
@@ -56,220 +44,85 @@ class VoiceManager(private val context: Context) {
                 if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
                     tts?.language = Locale.getDefault()
                 }
-                tts?.setSpeechRate(1.04f)
-                ttsReady = true
-
+                tts?.setSpeechRate(1.06f)
                 tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {
-                        _uiState.value = _uiState.value.copy(phase = VoicePhase.SPEAKING)
+                        _isSpeaking.value = true
                     }
 
                     override fun onDone(utteranceId: String?) {
-                        mainHandler.post {
-                            val cb = activeUtteranceCallback
-                            activeUtteranceCallback = null
-                            if (_uiState.value.handsFreeCallActive) {
-                                cb?.invoke()
-                            } else {
-                                _uiState.value = _uiState.value.copy(phase = VoicePhase.IDLE)
-                                cb?.invoke()
-                            }
-                        }
+                        _isSpeaking.value = false
                     }
 
                     @Deprecated("Deprecated in Java")
                     override fun onError(utteranceId: String?) {
-                        mainHandler.post {
-                            val cb = activeUtteranceCallback
-                            activeUtteranceCallback = null
-                            _uiState.value = _uiState.value.copy(phase = VoicePhase.IDLE)
-                            cb?.invoke()
-                        }
+                        _isSpeaking.value = false
                     }
                 })
+                ttsReady = true
+            }
+        }
+    }
 
-                pendingSpeakAfterInit?.let { (text, cb) ->
-                    pendingSpeakAfterInit = null
-                    speak(text, cb)
+    fun startListening(
+        onFinalResult: (String) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        stopSpeaking()
+        mainHandler.post {
+            try {
+                if (!SpeechRecognizer.isRecognitionAvailable(context)) {
+                    _isListening.value = false
+                    onError("خدمة التعرف على الصوت غير متوفرة على هذا الجهاز.")
+                    return@post
                 }
-            }
-        }
-    }
 
-    fun startSingleListening(onTranscript: (String) -> Unit) {
-        _uiState.value = _uiState.value.copy(handsFreeCallActive = false, errorHint = null)
-        onFinalTranscriptCallback = onTranscript
-        startListeningInternal()
-    }
-
-    fun startHandsFreeCall(onTranscript: (String) -> Unit) {
-        _uiState.value = _uiState.value.copy(handsFreeCallActive = true, errorHint = null)
-        onFinalTranscriptCallback = onTranscript
-        startListeningInternal()
-    }
-
-    fun resumeHandsFreeListeningIfActive() {
-        if (_uiState.value.handsFreeCallActive) {
-            mainHandler.postDelayed({
-                if (_uiState.value.handsFreeCallActive && _uiState.value.phase != VoicePhase.SPEAKING) {
-                    startListeningInternal()
-                }
-            }, 250L)
-        }
-    }
-
-    fun stopAllVoice() {
-        mainHandler.post {
-            _uiState.value = VoiceUiState(phase = VoicePhase.IDLE, handsFreeCallActive = false)
-            activeUtteranceCallback = null
-            try {
-                speechRecognizer?.stopListening()
-                speechRecognizer?.cancel()
-            } catch (_: Exception) {
-            }
-            try {
-                tts?.stop()
-            } catch (_: Exception) {
-            }
-        }
-    }
-
-    fun stopSpeakingOnly() {
-        mainHandler.post {
-            activeUtteranceCallback = null
-            try {
-                tts?.stop()
-            } catch (_: Exception) {
-            }
-            if (!_uiState.value.handsFreeCallActive) {
-                _uiState.value = _uiState.value.copy(phase = VoicePhase.IDLE)
-            }
-        }
-    }
-
-    fun markProcessing() {
-        _uiState.value = _uiState.value.copy(phase = VoicePhase.PROCESSING, partialTranscript = "")
-    }
-
-    fun markIdleIfNotInCall() {
-        if (!_uiState.value.handsFreeCallActive) {
-            _uiState.value = _uiState.value.copy(phase = VoicePhase.IDLE)
-        }
-    }
-
-    fun speak(rawText: String, onFinished: (() -> Unit)? = null) {
-        val cleanText = rawText
-            .replace(Regex("[*_`#>]"), " ")
-            .replace(Regex("\\s+"), " ")
-            .trim()
-            .take(3500)
-
-        if (cleanText.isEmpty()) {
-            onFinished?.invoke()
-            return
-        }
-
-        mainHandler.post {
-            if (!ttsReady || tts == null) {
-                pendingSpeakAfterInit = cleanText to onFinished
-                return@post
-            }
-
-            // اختر العربية إذا احتوى النص على حروف عربية، وإلا الإنجليزية
-            val hasArabic = cleanText.any { it in '\u0600'..'\u06FF' }
-            val targetLocale = if (hasArabic) Locale("ar") else Locale.US
-            val langResult = tts?.setLanguage(targetLocale)
-            if (langResult == TextToSpeech.LANG_MISSING_DATA || langResult == TextToSpeech.LANG_NOT_SUPPORTED) {
-                tts?.language = Locale.getDefault()
-            }
-
-            activeUtteranceCallback = onFinished
-            _uiState.value = _uiState.value.copy(phase = VoicePhase.SPEAKING)
-            val id = UUID.randomUUID().toString()
-            tts?.speak(cleanText, TextToSpeech.QUEUE_FLUSH, null, id)
-        }
-    }
-
-    private fun startListeningInternal() {
-        mainHandler.post {
-            if (!SpeechRecognizer.isRecognitionAvailable(context)) {
-                _uiState.value = _uiState.value.copy(
-                    phase = VoicePhase.IDLE,
-                    handsFreeCallActive = false,
-                    errorHint = "خدمة التعرف الصوتي غير متوفرة على النظام."
-                )
-                return@post
-            }
-
-            try {
-                tts?.stop()
                 speechRecognizer?.destroy()
-                speechRecognizer = SpeechRecognizer.createSpeechRecognizer(context.applicationContext).apply {
+                speechRecognizer = SpeechRecognizer.createSpeechRecognizer(context).apply {
                     setRecognitionListener(object : RecognitionListener {
                         override fun onReadyForSpeech(params: Bundle?) {
-                            _uiState.value = _uiState.value.copy(
-                                phase = VoicePhase.LISTENING,
-                                partialTranscript = "",
-                                errorHint = null
-                            )
+                            _isListening.value = true
+                            _partialText.value = ""
                         }
 
                         override fun onBeginningOfSpeech() {}
-
-                        override fun onRmsChanged(rmsdB: Float) {
-                            _uiState.value = _uiState.value.copy(
-                                rmsLevel = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
-                            )
-                        }
-
+                        override fun onRmsChanged(rmsdB: Float) {}
                         override fun onBufferReceived(buffer: ByteArray?) {}
 
                         override fun onEndOfSpeech() {
-                            _uiState.value = _uiState.value.copy(rmsLevel = 0f)
+                            _isListening.value = false
                         }
 
                         override fun onError(error: Int) {
-                            val fatalPermission = error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS
-                            val recoverable = error == SpeechRecognizer.ERROR_NO_MATCH ||
-                                error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
-
-                            if (!fatalPermission && recoverable && _uiState.value.handsFreeCallActive) {
-                                mainHandler.postDelayed({
-                                    if (_uiState.value.handsFreeCallActive) {
-                                        startListeningInternal()
-                                    }
-                                }, 450L)
-                            } else {
-                                _uiState.value = _uiState.value.copy(
-                                    phase = VoicePhase.IDLE,
-                                    handsFreeCallActive = if (fatalPermission) false else _uiState.value.handsFreeCallActive,
-                                    errorHint = if (fatalPermission) "يرجى منح إذن الميكروفون للتحدث المباشر." else null
-                                )
+                            _isListening.value = false
+                            _partialText.value = ""
+                            val msg = when (error) {
+                                SpeechRecognizer.ERROR_NO_MATCH -> "لم أسمع كلاماً واضحاً، حاول مرة أخرى."
+                                SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "انتهى وقت الاستماع."
+                                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "يرجى منح صلاحية الميكروفون."
+                                SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "تأكد من الاتصال بالإنترنت للتعرف الصوتي."
+                                else -> "تعذر التعرف على الصوت (رمز $error)"
                             }
+                            onError(msg)
                         }
 
                         override fun onResults(results: Bundle?) {
-                            val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                            val spoken = matches?.firstOrNull()?.trim().orEmpty()
+                            _isListening.value = false
+                            val list = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                            val spoken = list?.firstOrNull()?.trim().orEmpty()
+                            _partialText.value = ""
                             if (spoken.isNotEmpty()) {
-                                _uiState.value = _uiState.value.copy(
-                                    phase = VoicePhase.PROCESSING,
-                                    partialTranscript = spoken,
-                                    rmsLevel = 0f
-                                )
-                                onFinalTranscriptCallback?.invoke(spoken)
-                            } else if (_uiState.value.handsFreeCallActive) {
-                                startListeningInternal()
+                                onFinalResult(spoken)
                             } else {
-                                _uiState.value = _uiState.value.copy(phase = VoicePhase.IDLE, rmsLevel = 0f)
+                                onError("لم يتم التقاط نص من الصوت.")
                             }
                         }
 
                         override fun onPartialResults(partialResults: Bundle?) {
-                            val matches = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                            val partial = matches?.firstOrNull().orEmpty()
-                            if (partial.isNotBlank()) {
-                                _uiState.value = _uiState.value.copy(partialTranscript = partial)
+                            val list = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                            val partial = list?.firstOrNull()?.trim().orEmpty()
+                            if (partial.isNotEmpty()) {
+                                _partialText.value = partial
                             }
                         }
 
@@ -277,33 +130,74 @@ class VoiceManager(private val context: Context) {
                     })
                 }
 
+                val langTag = if (Locale.getDefault().language == "ar") {
+                    Locale.getDefault().toLanguageTag()
+                } else {
+                    "ar-SA"
+                }
+
                 val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ar-SA")
-                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "ar-SA")
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, langTag)
                     putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                     putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
                 }
                 speechRecognizer?.startListening(intent)
+                _isListening.value = true
             } catch (e: Exception) {
-                _uiState.value = _uiState.value.copy(
-                    phase = VoicePhase.IDLE,
-                    handsFreeCallActive = false,
-                    errorHint = e.message
-                )
+                _isListening.value = false
+                onError(e.message ?: "تعذر بدء الميكروفون")
+            }
+        }
+    }
+
+    fun stopListening() {
+        mainHandler.post {
+            try {
+                speechRecognizer?.stopListening()
+                speechRecognizer?.cancel()
+            } catch (_: Exception) {
+            } finally {
+                _isListening.value = false
+                _partialText.value = ""
+            }
+        }
+    }
+
+    fun speak(rawText: String) {
+        if (!ttsReady || rawText.isBlank()) return
+        val cleaned = rawText
+            .replace(Regex("https?://\\S+"), "")
+            .replace(Regex("[*_`#>]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .take(1500)
+        if (cleaned.isEmpty()) return
+
+        mainHandler.post {
+            _isSpeaking.value = true
+            tts?.speak(cleaned, TextToSpeech.QUEUE_FLUSH, null, UUID.randomUUID().toString())
+        }
+    }
+
+    fun stopSpeaking() {
+        mainHandler.post {
+            try {
+                tts?.stop()
+            } catch (_: Exception) {
+            } finally {
+                _isSpeaking.value = false
             }
         }
     }
 
     fun release() {
         mainHandler.post {
-            try {
-                speechRecognizer?.destroy()
-                speechRecognizer = null
-                tts?.shutdown()
-                tts = null
-            } catch (_: Exception) {
-            }
+            speechRecognizer?.destroy()
+            speechRecognizer = null
+            tts?.stop()
+            tts?.shutdown()
+            tts = null
         }
     }
 }
