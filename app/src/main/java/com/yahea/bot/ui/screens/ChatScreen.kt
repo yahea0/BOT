@@ -110,6 +110,7 @@ import com.yahea.bot.ui.theme.GlassContainer
 import com.yahea.bot.ui.theme.MonoColors
 import com.yahea.bot.ui.theme.MonolithGlassBackground
 import com.yahea.bot.utils.FileUtils
+import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.json.Json
 import java.io.File
 
@@ -205,7 +206,6 @@ fun ChatScreen(viewModel: MainViewModel) {
                         .navigationBarsPadding()
                         .imePadding()
                 ) {
-                    // الشريط الزجاجي العلوي
                     TopGlassBar(
                         activeBot = activeBot,
                         activeKeysCount = apiKeys.count { it.status == KeyStatus.ACTIVE.name },
@@ -222,7 +222,6 @@ fun ChatScreen(viewModel: MainViewModel) {
                         }
                     )
 
-                    // شريط الحالة اللحظي (الرؤية / التحدث / التنفيذ / الصلاحيات)
                     LiveStatusStrip(
                         activeBot = activeBot,
                         agentIsRunning = agentState.isRunning,
@@ -246,7 +245,6 @@ fun ChatScreen(viewModel: MainViewModel) {
                         }
                     )
 
-                    // قائمة المحادثات مع التذكر الكامل للسياق
                     Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                         if (messages.isEmpty()) {
                             EmptyGlassWelcome(
@@ -302,7 +300,6 @@ fun ChatScreen(viewModel: MainViewModel) {
                         }
                     }
 
-                    // شريط المرفقات الجاهزة للإرسال
                     AnimatedVisibility(visible = pendingAttachments.isNotEmpty()) {
                         Row(
                             modifier = Modifier
@@ -359,7 +356,6 @@ fun ChatScreen(viewModel: MainViewModel) {
                         }
                     }
 
-                    // شريط الإدخال الزجاجي السفلي
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -375,7 +371,6 @@ fun ChatScreen(viewModel: MainViewModel) {
                                 verticalAlignment = Alignment.Bottom,
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                // زر إرفاق صور أو ملفات أو كاميرا
                                 Box {
                                     IconButton(
                                         onClick = { showAttachMenu = true },
@@ -423,7 +418,6 @@ fun ChatScreen(viewModel: MainViewModel) {
 
                                 Spacer(Modifier.width(8.dp))
 
-                                // مربع الكتابة الشفاف
                                 Box(
                                     modifier = Modifier
                                         .weight(1f)
@@ -452,7 +446,6 @@ fun ChatScreen(viewModel: MainViewModel) {
 
                                 Spacer(Modifier.width(6.dp))
 
-                                // زر الميكروفون للتحدث المباشر
                                 IconButton(
                                     onClick = { viewModel.toggleDirectVoiceTalk() },
                                     modifier = Modifier
@@ -471,7 +464,6 @@ fun ChatScreen(viewModel: MainViewModel) {
 
                                 Spacer(Modifier.width(6.dp))
 
-                                // زر الإرسال أو الإيقاف
                                 val canSend = inputText.isNotBlank() || pendingAttachments.isNotEmpty()
                                 IconButton(
                                     onClick = {
@@ -503,7 +495,6 @@ fun ChatScreen(viewModel: MainViewModel) {
                 }
             }
 
-            // النوافذ والحوارات المنبثقة
             if (showKeysModelsSheet) {
                 KeysAndModelsSheet(
                     viewModel = viewModel,
@@ -515,7 +506,6 @@ fun ChatScreen(viewModel: MainViewModel) {
                 BotsManagerSheet(
                     bots = bots,
                     activeBotId = activeBot?.id,
-                    models = models,
                     onSelectBot = {
                         viewModel.selectBot(it)
                         showBotsSheet = false
@@ -615,7 +605,6 @@ private fun TopGlassBar(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        // منتقي البوت النشط
         GlassContainer(
             shape = RoundedCornerShape(18.dp),
             brightVariant = true,
@@ -668,7 +657,6 @@ private fun TopGlassBar(
             }
         }
 
-        // زر إعدادات ذكاء النموذج والقدرات للبوت الحالي
         GlassContainer(
             shape = CircleShape,
             padding = 10.dp,
@@ -677,7 +665,6 @@ private fun TopGlassBar(
             Icon(Icons.Default.Tune, contentDescription = "ذكاء النموذج", tint = MonoColors.PureWhite, modifier = Modifier.size(20.dp))
         }
 
-        // زر المفاتيح (+100) والنماذج
         GlassContainer(
             shape = RoundedCornerShape(16.dp),
             brightVariant = totalKeysCount == 0,
@@ -696,7 +683,6 @@ private fun TopGlassBar(
             }
         }
 
-        // زر النافذة العائمة
         GlassContainer(
             shape = CircleShape,
             brightVariant = isHudRunning,
@@ -706,7 +692,6 @@ private fun TopGlassBar(
             Icon(Icons.Default.Layers, contentDescription = "نافذة عائمة", tint = MonoColors.PureWhite, modifier = Modifier.size(20.dp))
         }
 
-        // زر الصلاحيات والتحكم بالهاتف
         GlassContainer(
             shape = CircleShape,
             brightVariant = accessibilityEnabled,
@@ -942,7 +927,6 @@ private fun MessageGlassBubble(
             modifier = Modifier.widthIn(max = 330.dp)
         ) {
             Column {
-                // التفكير الداخلي الحقيقي للنموذج (إذا توفر)
                 if (!isUser && !message.thoughtsText.isNullOrBlank()) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -977,7 +961,6 @@ private fun MessageGlassBubble(
                     Spacer(Modifier.height(6.dp))
                 }
 
-                // سجل إجراءات التحكم بالهاتف والأدوات المنفذة
                 if (!isUser && toolLogs.isNotEmpty()) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -1015,7 +998,6 @@ private fun MessageGlassBubble(
                     Spacer(Modifier.height(6.dp))
                 }
 
-                // الصور والملفات المرفقة (مرسلة أو مستقبلة)
                 if (attachments.isNotEmpty()) {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         attachments.forEach { att ->
@@ -1084,7 +1066,6 @@ private fun MessageGlassBubble(
                     Spacer(Modifier.height(8.dp))
                 }
 
-                // نص الرسالة
                 if (message.text.isNotBlank()) {
                     Text(
                         text = message.text,
@@ -1094,7 +1075,6 @@ private fun MessageGlassBubble(
                     )
                 }
 
-                // مصادر البحث في الإنترنت
                 if (sources.isNotEmpty()) {
                     Spacer(Modifier.height(8.dp))
                     Row(
@@ -1121,7 +1101,6 @@ private fun MessageGlassBubble(
 
                 Spacer(Modifier.height(8.dp))
 
-                // التذييل الإلزامي تحت كل رسالة: الوقت والتاريخ + نسخ + حذف + نطق
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
