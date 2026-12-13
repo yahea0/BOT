@@ -35,6 +35,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
@@ -42,7 +43,9 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.CameraAlt
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Download
@@ -55,7 +58,9 @@ import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.PhoneAndroid
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Psychology
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.RemoveRedEye
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
@@ -95,6 +100,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import coil.compose.rememberAsyncImagePainter
 import com.yahea.bot.data.AttachmentItem
 import com.yahea.bot.data.BotEntity
@@ -107,10 +113,11 @@ import com.yahea.bot.data.ThinkingSupportType
 import com.yahea.bot.data.ToolExecutionLog
 import com.yahea.bot.ui.MainViewModel
 import com.yahea.bot.ui.theme.GlassContainer
+import com.yahea.bot.ui.theme.GlassPrimaryButton
+import com.yahea.bot.ui.theme.GlassSecondaryButton
 import com.yahea.bot.ui.theme.MonoColors
 import com.yahea.bot.ui.theme.MonolithGlassBackground
 import com.yahea.bot.utils.FileUtils
-import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.json.Json
 import java.io.File
 
@@ -132,6 +139,7 @@ fun ChatScreen(viewModel: MainViewModel) {
     val pendingAttachments by viewModel.pendingAttachments.collectAsState()
     val accessibilityEnabled by viewModel.accessibilityEnabled.collectAsState()
     val overlayEnabled by viewModel.overlayEnabled.collectAsState()
+    val batteryIgnored by viewModel.batteryOptimizationIgnored.collectAsState()
     val toastMsg by viewModel.toastMessage.collectAsState()
 
     var inputText by remember { mutableStateOf("") }
@@ -142,6 +150,9 @@ fun ChatScreen(viewModel: MainViewModel) {
     var showNewBotDialog by remember { mutableStateOf(false) }
     var showPermissionsSheet by remember { mutableStateOf(false) }
     var previewImageAttachment by remember { mutableStateOf<AttachmentItem?>(null) }
+    var confirmDeleteMessage by remember { mutableStateOf<ChatMessageEntity?>(null) }
+    var htmlPreviewData by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var fullCodeData by remember { mutableStateOf<Pair<String, String>?>(null) }
 
     val snackbarHostState = remember { SnackbarHostState() }
     val listState = rememberLazyListState()
@@ -176,9 +187,10 @@ fun ChatScreen(viewModel: MainViewModel) {
         viewModel.clearToast()
     }
 
-    LaunchedEffect(messages.size) {
-        if (messages.isNotEmpty()) {
-            listState.animateScrollToItem(messages.lastIndex)
+    LaunchedEffect(messages.size, agentState.isRunning, agentState.liveAnswerText.length) {
+        val total = messages.size + if (agentState.isRunning) 1 else 0
+        if (total > 0) {
+            listState.animateScrollToItem((total - 1).coerceAtLeast(0))
         }
     }
 
@@ -246,7 +258,7 @@ fun ChatScreen(viewModel: MainViewModel) {
                     )
 
                     Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                        if (messages.isEmpty()) {
+                        if (messages.isEmpty() && !agentState.isRunning) {
                             EmptyGlassWelcome(
                                 bot = activeBot,
                                 hasKeys = apiKeys.isNotEmpty(),
@@ -265,10 +277,22 @@ fun ChatScreen(viewModel: MainViewModel) {
                                 items(messages, key = { it.id }) { msg ->
                                     MessageGlassBubble(
                                         message = msg,
+                                        uploadingAttachmentIds = agentState.uploadingAttachmentIds,
                                         onCopy = { viewModel.copyMessage(msg) },
-                                        onDelete = { viewModel.deleteMessage(msg.id) },
+                                        onRetry = { viewModel.retryMessage(msg) },
+                                        onRequestDelete = { confirmDeleteMessage = msg },
                                         onSpeak = { viewModel.speakMessage(msg.text) },
                                         onImageClick = { previewImageAttachment = it },
+                                        onCopyCode = { code ->
+                                            FileUtils.copyToClipboard(context, "Code", code)
+                                            viewModel.showToast("تم نسخ الكود.")
+                                        },
+                                        onPreviewHtml = { html, title ->
+                                            htmlPreviewData = title to html
+                                        },
+                                        onViewFullCode = { title, code ->
+                                            fullCodeData = title to code
+                                        },
                                         onSaveAttachment = { att ->
                                             val saved = FileUtils.saveToDeviceDownloadsOrGallery(
                                                 context,
@@ -296,10 +320,37 @@ fun ChatScreen(viewModel: MainViewModel) {
                                         }
                                     )
                                 }
+
+                                // فقاعة البث الحي المباشر مثل AI Studio أثناء تفكير النموذج وتنفيذ الخطوات
+                                if (agentState.isRunning) {
+                                    item(key = "live-streaming-preview") {
+                                        LiveStreamingBubble(
+                                            statusText = agentState.statusText,
+                                            liveThoughts = agentState.liveThoughtsText,
+                                            liveAnswer = agentState.liveAnswerText,
+                                            liveTools = agentState.liveToolLogs,
+                                            onOpenUrl = { url ->
+                                                runCatching {
+                                                    context.startActivity(
+                                                        Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                                    )
+                                                }
+                                            },
+                                            onCopyCode = { code ->
+                                                FileUtils.copyToClipboard(context, "Code", code)
+                                                viewModel.showToast("تم نسخ الكود.")
+                                            },
+                                            onPreviewHtml = { html, title -> htmlPreviewData = title to html },
+                                            onViewFullCode = { title, code -> fullCodeData = title to code },
+                                            onStop = { viewModel.stopAgentOrSpeech() }
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
 
+                    // شريط المرفقات الجاهزة مع مؤشر التحضير والتحميل
                     AnimatedVisibility(visible = pendingAttachments.isNotEmpty()) {
                         Row(
                             modifier = Modifier
@@ -315,32 +366,57 @@ fun ChatScreen(viewModel: MainViewModel) {
                                     padding = 8.dp
                                 ) {
                                     Row(verticalAlignment = Alignment.CenterVertically) {
-                                        if (att.isImage) {
-                                            Image(
-                                                painter = rememberAsyncImagePainter(File(att.localPath)),
-                                                contentDescription = null,
-                                                modifier = Modifier
-                                                    .size(34.dp)
-                                                    .clip(RoundedCornerShape(8.dp)),
-                                                contentScale = ContentScale.Crop
-                                            )
-                                        } else {
-                                            Icon(
-                                                Icons.Default.InsertDriveFile,
-                                                contentDescription = null,
-                                                tint = MonoColors.PureWhite,
-                                                modifier = Modifier.size(24.dp)
-                                            )
+                                        Box(
+                                            modifier = Modifier.size(36.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            if (att.isPreparing) {
+                                                CircularProgressIndicator(
+                                                    modifier = Modifier.size(22.dp),
+                                                    strokeWidth = 2.dp,
+                                                    color = MonoColors.PureWhite
+                                                )
+                                            } else if (att.isImage && att.localPath.isNotBlank()) {
+                                                Image(
+                                                    painter = rememberAsyncImagePainter(File(att.localPath)),
+                                                    contentDescription = null,
+                                                    modifier = Modifier
+                                                        .fillMaxSize()
+                                                        .clip(RoundedCornerShape(8.dp)),
+                                                    contentScale = ContentScale.Crop
+                                                )
+                                            } else {
+                                                Icon(
+                                                    Icons.Default.InsertDriveFile,
+                                                    contentDescription = null,
+                                                    tint = MonoColors.PureWhite,
+                                                    modifier = Modifier.size(24.dp)
+                                                )
+                                            }
                                         }
                                         Spacer(Modifier.width(8.dp))
-                                        Text(
-                                            text = att.displayName,
-                                            color = MonoColors.PureWhite,
-                                            fontSize = 11.sp,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.widthIn(max = 120.dp)
-                                        )
+                                        Column(modifier = Modifier.widthIn(max = 130.dp)) {
+                                            Text(
+                                                text = att.displayName,
+                                                color = MonoColors.PureWhite,
+                                                fontSize = 11.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                if (att.isPreparing) {
+                                                    Text("جاري التحميل...", color = MonoColors.WhiteSecondary, fontSize = 9.sp)
+                                                } else {
+                                                    Icon(Icons.Default.CheckCircle, null, tint = MonoColors.PureWhite, modifier = Modifier.size(11.dp))
+                                                    Spacer(Modifier.width(3.dp))
+                                                    Text(
+                                                        "جاهز • ${FileUtils.formatFileSize(att.sizeBytes)}",
+                                                        color = MonoColors.WhiteSecondary,
+                                                        fontSize = 9.sp
+                                                    )
+                                                }
+                                            }
+                                        }
                                         Spacer(Modifier.width(6.dp))
                                         Icon(
                                             Icons.Default.Close,
@@ -356,6 +432,7 @@ fun ChatScreen(viewModel: MainViewModel) {
                         }
                     }
 
+                    // شريط الإدخال الزجاجي السفلي (يدعم الرسائل الطويلة جداً بسلاسة)
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -406,7 +483,7 @@ fun ChatScreen(viewModel: MainViewModel) {
                                             }
                                         )
                                         DropdownMenuItem(
-                                            text = { Text("إرسال ملف (PDF / مستند / أي ملف)", color = MonoColors.PureWhite) },
+                                            text = { Text("إرسال ملف (PDF / HTML / مستند / أي ملف)", color = MonoColors.PureWhite) },
                                             leadingIcon = { Icon(Icons.Default.AttachFile, null, tint = MonoColors.PureWhite) },
                                             onClick = {
                                                 showAttachMenu = false
@@ -421,13 +498,14 @@ fun ChatScreen(viewModel: MainViewModel) {
                                 Box(
                                     modifier = Modifier
                                         .weight(1f)
-                                        .heightIn(min = 40.dp, max = 130.dp)
+                                        .heightIn(min = 40.dp, max = 165.dp)
+                                        .verticalScroll(rememberScrollState())
                                         .padding(vertical = 8.dp),
                                     contentAlignment = Alignment.CenterStart
                                 ) {
                                     if (inputText.isEmpty()) {
                                         Text(
-                                            text = if (isListening) "أتحدث الآن..." else "تحدّث أو اكتب أمراً للمساعد...",
+                                            text = if (isListening) "أتحدث الآن..." else "تحدّث أو اكتب أمراً أو رسالة طويلة...",
                                             color = MonoColors.WhiteMuted,
                                             fontSize = 14.sp
                                         )
@@ -506,6 +584,7 @@ fun ChatScreen(viewModel: MainViewModel) {
                 BotsManagerSheet(
                     bots = bots,
                     activeBotId = activeBot?.id,
+                    models = models,
                     onSelectBot = {
                         viewModel.selectBot(it)
                         showBotsSheet = false
@@ -528,7 +607,7 @@ fun ChatScreen(viewModel: MainViewModel) {
                 BotEditorDialog(
                     existingBot = showBotEditorDialog,
                     availableModels = models,
-                    onSave = { name, desc, prompt, modelId, tLevel, tBudget, incThoughts, temp, web, phone, live, voice ->
+                    onSave = { name, desc, prompt, modelId, tLevel, tBudget, incThoughts, temp, ctxLimit, web, phone, live, voice ->
                         viewModel.saveBot(
                             existingId = showBotEditorDialog?.id,
                             name = name,
@@ -539,6 +618,7 @@ fun ChatScreen(viewModel: MainViewModel) {
                             thinkingBudget = tBudget,
                             includeThoughts = incThoughts,
                             temperature = temp,
+                            contextTokenLimit = ctxLimit,
                             webSearchEnabled = web,
                             phoneControlEnabled = phone,
                             liveVisionEnabled = live,
@@ -558,6 +638,7 @@ fun ChatScreen(viewModel: MainViewModel) {
                 PermissionsSetupSheet(
                     accessibilityEnabled = accessibilityEnabled,
                     overlayEnabled = overlayEnabled,
+                    batteryIgnored = batteryIgnored,
                     isHudRunning = isHudRunning,
                     onToggleHud = { viewModel.toggleFloatingHud() },
                     onRefresh = { viewModel.refreshPermissionsState() },
@@ -580,6 +661,193 @@ fun ChatScreen(viewModel: MainViewModel) {
                     onShare = { FileUtils.openOrShareFile(context, att.localPath, att.mimeType, true) },
                     onDismiss = { previewImageAttachment = null }
                 )
+            }
+
+            // نافذة تأكيد الحذف
+            confirmDeleteMessage?.let { msgToDelete ->
+                DeleteConfirmDialog(
+                    onConfirm = {
+                        viewModel.deleteMessage(msgToDelete.id)
+                        confirmDeleteMessage = null
+                    },
+                    onDismiss = { confirmDeleteMessage = null }
+                )
+            }
+
+            // نافذة معاينة صفحات HTML مباشرة داخل التطبيق
+            htmlPreviewData?.let { (title, html) ->
+                HtmlPreviewDialog(
+                    htmlContent = html,
+                    title = title,
+                    onOpenFullCode = {
+                        htmlPreviewData = null
+                        fullCodeData = "كود $title كاملاً" to html
+                    },
+                    onDismiss = { htmlPreviewData = null }
+                )
+            }
+
+            // نافذة عرض ونسخ الكود الكامل
+            fullCodeData?.let { (title, code) ->
+                FullCodeDialog(
+                    title = title,
+                    code = code,
+                    onCopy = {
+                        FileUtils.copyToClipboard(context, title, code)
+                        viewModel.showToast("تم نسخ الكود كاملاً.")
+                    },
+                    onDismiss = { fullCodeData = null }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DeleteConfirmDialog(
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    Dialog(onDismissRequest = onDismiss) {
+        GlassContainer(
+            shape = RoundedCornerShape(22.dp),
+            brightVariant = true,
+            padding = 18.dp,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text("تأكيد حذف الرسالة", color = MonoColors.PureWhite, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                Text(
+                    "هل أنت متأكد أنك تريد حذف هذه الرسالة من سجل المحادثة نهائياً؟",
+                    color = MonoColors.WhiteSecondary,
+                    fontSize = 13.sp
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                    GlassSecondaryButton(onClick = onDismiss, modifier = Modifier.weight(1f)) {
+                        Text("إلغاء", fontSize = 12.sp)
+                    }
+                    GlassPrimaryButton(onClick = onConfirm, modifier = Modifier.weight(1f)) {
+                        Text("نعم، حذف", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LiveStreamingBubble(
+    statusText: String,
+    liveThoughts: String,
+    liveAnswer: String,
+    liveTools: List<ToolExecutionLog>,
+    onOpenUrl: (String) -> Unit,
+    onCopyCode: (String) -> Unit,
+    onPreviewHtml: (String, String) -> Unit,
+    onViewFullCode: (String, String) -> Unit,
+    onStop: () -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.Start
+    ) {
+        GlassContainer(
+            shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp, bottomStart = 6.dp, bottomEnd = 20.dp),
+            brightVariant = false,
+            padding = 12.dp,
+            modifier = Modifier.fillMaxWidth(0.95f)
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                // شريط الحالة الحي
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(14.dp),
+                        strokeWidth = 2.dp,
+                        color = MonoColors.PureWhite
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = statusText,
+                        color = MonoColors.PureWhite,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Surface(
+                        color = MonoColors.GlassFrostMid,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.clickable { onStop() }
+                    ) {
+                        Text(
+                            "إيقاف",
+                            color = MonoColors.PureWhite,
+                            fontSize = 10.sp,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
+                }
+
+                // عرض التفكير الحي ومباشرة أثناء كتابة النموذج له مثل AI Studio
+                if (liveThoughts.isNotBlank()) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0x88141414))
+                            .border(1.dp, MonoColors.BorderHairline, RoundedCornerShape(12.dp))
+                            .padding(8.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Default.Psychology, null, tint = MonoColors.PureWhite, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("تفكير النموذج (بث حي)...", color = MonoColors.PureWhite, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        }
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = liveThoughts,
+                            color = MonoColors.WhiteSecondary,
+                            fontSize = 11.sp,
+                            lineHeight = 16.sp
+                        )
+                    }
+                }
+
+                // عرض الخطوات المنفذة على الهاتف لحظة بلحظة
+                if (liveTools.isNotEmpty()) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0x66121212))
+                            .border(1.dp, MonoColors.BorderHairline, RoundedCornerShape(12.dp))
+                            .padding(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Default.PhoneAndroid, null, tint = MonoColors.PureWhite, modifier = Modifier.size(13.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("الخطوات المنفذة (${liveTools.size}):", color = MonoColors.PureWhite, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        }
+                        liveTools.forEachIndexed { idx, log ->
+                            Text(
+                                text = "${idx + 1}. ${if (log.success) "✓" else "✕"} ${log.summary}",
+                                color = MonoColors.WhiteSecondary,
+                                fontSize = 11.sp
+                            )
+                        }
+                    }
+                }
+
+                // عرض الإجابة الحية وهي تتدفق كلمة بكلمة
+                if (liveAnswer.isNotBlank()) {
+                    RichMessageContent(
+                        rawText = liveAnswer,
+                        onOpenUrl = onOpenUrl,
+                        onCopyCode = onCopyCode,
+                        onPreviewHtml = onPreviewHtml,
+                        onViewFullCode = onViewFullCode
+                    )
+                }
             }
         }
     }
@@ -867,7 +1135,7 @@ private fun EmptyGlassWelcome(
         val suggestions = listOf(
             "افتح الإعدادات وتحقق من اتصال الواي فاي" to false,
             "انظر للشاشة الآن وأخبرني ماذا يظهر عليها" to true,
-            "ابحث في الإنترنت عن أحدث أخبار الذكاء الاصطناعي اليوم" to false,
+            "صمم لي صفحة HTML للعبة تفاعلية رائعة" to false,
             "أنشئ لي ملف PDF منظم لخطة يومية احترافية" to false
         )
         suggestions.forEach { (prompt, withScreen) ->
@@ -888,10 +1156,15 @@ private fun EmptyGlassWelcome(
 @Composable
 private fun MessageGlassBubble(
     message: ChatMessageEntity,
+    uploadingAttachmentIds: Map<String, String>,
     onCopy: () -> Unit,
-    onDelete: () -> Unit,
+    onRetry: () -> Unit,
+    onRequestDelete: () -> Unit,
     onSpeak: () -> Unit,
     onImageClick: (AttachmentItem) -> Unit,
+    onCopyCode: (String) -> Unit,
+    onPreviewHtml: (String, String) -> Unit,
+    onViewFullCode: (String, String) -> Unit,
     onSaveAttachment: (AttachmentItem) -> Unit,
     onOpenAttachment: (AttachmentItem) -> Unit,
     onShareAttachment: (AttachmentItem) -> Unit,
@@ -924,7 +1197,7 @@ private fun MessageGlassBubble(
             ),
             brightVariant = isUser,
             padding = 12.dp,
-            modifier = Modifier.widthIn(max = 330.dp)
+            modifier = Modifier.widthIn(max = 340.dp)
         ) {
             Column {
                 if (!isUser && !message.thoughtsText.isNullOrBlank()) {
@@ -972,7 +1245,7 @@ private fun MessageGlassBubble(
                     ) {
                         Icon(Icons.Default.PhoneAndroid, null, tint = MonoColors.WhiteSecondary, modifier = Modifier.size(14.dp))
                         Spacer(Modifier.width(5.dp))
-                        Text("إجراءات منفذة (${toolLogs.size})", color = MonoColors.WhiteSecondary, fontSize = 11.sp)
+                        Text("الخطوات المنفذة (${toolLogs.size})", color = MonoColors.WhiteSecondary, fontSize = 11.sp)
                         Spacer(Modifier.width(4.dp))
                         Icon(
                             if (showTools) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
@@ -986,9 +1259,9 @@ private fun MessageGlassBubble(
                             modifier = Modifier.padding(top = 6.dp, bottom = 8.dp),
                             verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
-                            toolLogs.forEach { log ->
+                            toolLogs.forEachIndexed { idx, log ->
                                 Text(
-                                    text = "${if (log.success) "✓" else "✕"} ${log.summary}",
+                                    text = "${idx + 1}. ${if (log.success) "✓" else "✕"} ${log.summary}",
                                     color = MonoColors.WhiteSecondary,
                                     fontSize = 11.sp
                                 )
@@ -998,21 +1271,47 @@ private fun MessageGlassBubble(
                     Spacer(Modifier.height(6.dp))
                 }
 
+                // الصور والملفات المرفقة مع مؤشر التحميل/الرفع ومعاينة HTML
                 if (attachments.isNotEmpty()) {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         attachments.forEach { att ->
+                            val uploadStatus = uploadingAttachmentIds[att.id]
+                            val isUploading = uploadStatus != null && uploadStatus != "تم"
+
                             if (att.isImage && File(att.localPath).exists()) {
                                 Column {
-                                    Image(
-                                        painter = rememberAsyncImagePainter(File(att.localPath)),
-                                        contentDescription = att.displayName,
+                                    Box(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .heightIn(max = 220.dp)
                                             .clip(RoundedCornerShape(14.dp))
-                                            .clickable { onImageClick(att) },
-                                        contentScale = ContentScale.Crop
-                                    )
+                                            .clickable { onImageClick(att) }
+                                    ) {
+                                        Image(
+                                            painter = rememberAsyncImagePainter(File(att.localPath)),
+                                            contentDescription = att.displayName,
+                                            modifier = Modifier.fillMaxWidth(),
+                                            contentScale = ContentScale.Crop
+                                        )
+                                        if (isUploading) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .matchParentSize()
+                                                    .background(Color(0xA6000000)),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                                    CircularProgressIndicator(
+                                                        modifier = Modifier.size(28.dp),
+                                                        strokeWidth = 2.5.dp,
+                                                        color = MonoColors.PureWhite
+                                                    )
+                                                    Spacer(Modifier.height(6.dp))
+                                                    Text(uploadStatus ?: "جاري الرفع...", color = MonoColors.PureWhite, fontSize = 11.sp)
+                                                }
+                                            }
+                                        }
+                                    }
                                     Row(
                                         modifier = Modifier.padding(top = 4.dp),
                                         horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -1032,31 +1331,84 @@ private fun MessageGlassBubble(
                                     }
                                 }
                             } else {
+                                val isHtmlFile = FileUtils.isHtmlAttachment(
+                                    FileUtils.AttachmentItemLike(att.displayName, att.mimeType)
+                                )
                                 Surface(
                                     color = MonoColors.GlassFrostSubtle,
                                     shape = RoundedCornerShape(12.dp),
                                     border = BorderStroke(1.dp, MonoColors.BorderHairline)
                                 ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(10.dp)
-                                    ) {
-                                        Icon(Icons.Default.InsertDriveFile, null, tint = MonoColors.PureWhite, modifier = Modifier.size(20.dp))
-                                        Spacer(Modifier.width(8.dp))
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(att.displayName, color = MonoColors.PureWhite, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                            Text(FileUtils.formatFileSize(att.sizeBytes), color = MonoColors.WhiteMuted, fontSize = 10.sp)
+                                    Column(modifier = Modifier.fillMaxWidth().padding(10.dp)) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            if (isUploading) {
+                                                CircularProgressIndicator(
+                                                    modifier = Modifier.size(20.dp),
+                                                    strokeWidth = 2.dp,
+                                                    color = MonoColors.PureWhite
+                                                )
+                                            } else {
+                                                Icon(Icons.Default.InsertDriveFile, null, tint = MonoColors.PureWhite, modifier = Modifier.size(20.dp))
+                                            }
+                                            Spacer(Modifier.width(8.dp))
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(att.displayName, color = MonoColors.PureWhite, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                Text(
+                                                    if (isUploading) (uploadStatus ?: "جاري الرفع...") else FileUtils.formatFileSize(att.sizeBytes),
+                                                    color = MonoColors.WhiteMuted,
+                                                    fontSize = 10.sp
+                                                )
+                                            }
+                                            IconButton(onClick = { onOpenAttachment(att) }, modifier = Modifier.size(28.dp)) {
+                                                Icon(Icons.AutoMirrored.Filled.OpenInNew, "فتح", tint = MonoColors.PureWhite, modifier = Modifier.size(16.dp))
+                                            }
+                                            IconButton(onClick = { onSaveAttachment(att) }, modifier = Modifier.size(28.dp)) {
+                                                Icon(Icons.Default.Download, "حفظ", tint = MonoColors.PureWhite, modifier = Modifier.size(16.dp))
+                                            }
+                                            IconButton(onClick = { onShareAttachment(att) }, modifier = Modifier.size(28.dp)) {
+                                                Icon(Icons.Default.Share, "مشاركة", tint = MonoColors.PureWhite, modifier = Modifier.size(16.dp))
+                                            }
                                         }
-                                        IconButton(onClick = { onOpenAttachment(att) }, modifier = Modifier.size(28.dp)) {
-                                            Icon(Icons.AutoMirrored.Filled.OpenInNew, "فتح", tint = MonoColors.PureWhite, modifier = Modifier.size(16.dp))
-                                        }
-                                        IconButton(onClick = { onSaveAttachment(att) }, modifier = Modifier.size(28.dp)) {
-                                            Icon(Icons.Default.Download, "حفظ", tint = MonoColors.PureWhite, modifier = Modifier.size(16.dp))
-                                        }
-                                        IconButton(onClick = { onShareAttachment(att) }, modifier = Modifier.size(28.dp)) {
-                                            Icon(Icons.Default.Share, "مشاركة", tint = MonoColors.PureWhite, modifier = Modifier.size(16.dp))
+
+                                        if (isHtmlFile) {
+                                            Spacer(Modifier.height(6.dp))
+                                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                Surface(
+                                                    color = MonoColors.PureWhite,
+                                                    shape = RoundedCornerShape(8.dp),
+                                                    modifier = Modifier.clickable {
+                                                        val html = FileUtils.readFileTextSafe(att.localPath)
+                                                        if (html.isNotBlank()) onPreviewHtml(html, att.displayName)
+                                                    }
+                                                ) {
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                                    ) {
+                                                        Icon(Icons.Default.PlayArrow, null, tint = MonoColors.PureBlack, modifier = Modifier.size(13.dp))
+                                                        Spacer(Modifier.width(3.dp))
+                                                        Text("معاينة الصفحة", color = MonoColors.PureBlack, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                                                    }
+                                                }
+                                                Surface(
+                                                    color = MonoColors.GlassFrostMid,
+                                                    shape = RoundedCornerShape(8.dp),
+                                                    border = BorderStroke(1.dp, MonoColors.BorderSoft),
+                                                    modifier = Modifier.clickable {
+                                                        val html = FileUtils.readFileTextSafe(att.localPath)
+                                                        if (html.isNotBlank()) onViewFullCode("كود ${att.displayName}", html)
+                                                    }
+                                                ) {
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                                    ) {
+                                                        Icon(Icons.Default.Code, null, tint = MonoColors.PureWhite, modifier = Modifier.size(13.dp))
+                                                        Spacer(Modifier.width(3.dp))
+                                                        Text("الكود كاملاً", color = MonoColors.PureWhite, fontSize = 10.sp)
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -1066,12 +1418,14 @@ private fun MessageGlassBubble(
                     Spacer(Modifier.height(8.dp))
                 }
 
+                // عرض النص والروابط والأكواد بذكاء وفصل تام
                 if (message.text.isNotBlank()) {
-                    Text(
-                        text = message.text,
-                        color = MonoColors.PureWhite,
-                        fontSize = 14.sp,
-                        lineHeight = 20.sp
+                    RichMessageContent(
+                        rawText = message.text,
+                        onOpenUrl = onOpenUrl,
+                        onCopyCode = onCopyCode,
+                        onPreviewHtml = onPreviewHtml,
+                        onViewFullCode = onViewFullCode
                     )
                 }
 
@@ -1090,7 +1444,7 @@ private fun MessageGlassBubble(
                             ) {
                                 Text(
                                     text = src.title.take(28),
-                                    color = MonoColors.WhiteSecondary,
+                                    color = Color(0xFF7CE8FF),
                                     fontSize = 10.sp,
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                                 )
@@ -1101,6 +1455,7 @@ private fun MessageGlassBubble(
 
                 Spacer(Modifier.height(8.dp))
 
+                // تذييل كل رسالة: الوقت والتاريخ + إعادة الإرسال + نطق + نسخ + حذف (مع تأكيد)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -1115,6 +1470,14 @@ private fun MessageGlassBubble(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
+                        Icon(
+                            Icons.Default.Refresh,
+                            contentDescription = "إعادة المحاولة",
+                            tint = MonoColors.WhiteSecondary,
+                            modifier = Modifier
+                                .size(16.dp)
+                                .clickable { onRetry() }
+                        )
                         if (!isUser) {
                             Icon(
                                 Icons.AutoMirrored.Filled.VolumeUp,
@@ -1139,7 +1502,7 @@ private fun MessageGlassBubble(
                             tint = MonoColors.WhiteSecondary,
                             modifier = Modifier
                                 .size(16.dp)
-                                .clickable { onDelete() }
+                                .clickable { onRequestDelete() }
                         )
                     }
                 }
