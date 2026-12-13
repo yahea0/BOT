@@ -28,25 +28,27 @@ jobs:
           gradle-version: '8.11.1'
           validate-wrappers: false
 
-      - name: Build Debug APK
-        run: gradle assembleDebug --no-daemon --stacktrace
+      - name: Build Shrunk Release APK
+        run: gradle assembleRelease --no-daemon --stacktrace
 
-      - name: Rename Output APK
+      - name: Package Compressed ZIP & APK
         run: |
           mkdir -p release_apk
-          cp app/build/outputs/apk/debug/app-debug.apk release_apk/MonolithBot-v1.0.${{ github.run_number }}.apk
+          cp app/build/outputs/apk/release/app-release.apk release_apk/MonolithBot-v1.0.${{ github.run_number }}.apk
+          zip -9 -j release_apk/MonolithBot-v1.0.${{ github.run_number }}.zip release_apk/MonolithBot-v1.0.${{ github.run_number }}.apk
+          ls -lh release_apk/
 
-      - name: Upload Direct APK Artifact
+      - name: Upload Compressed ZIP Artifact
         uses: actions/upload-artifact@v7
         with:
-          path: release_apk/MonolithBot-v1.0.${{ github.run_number }}.apk
+          path: release_apk/MonolithBot-v1.0.${{ github.run_number }}.zip
           archive: false
           if-no-files-found: error
 
-      - name: Publish APK to GitHub Releases
+      - name: Publish Compressed ZIP to GitHub Releases
         uses: softprops/action-gh-release@v3
         with:
           tag_name: v1.0.${{ github.run_number }}
           name: MonolithBot v1.0.${{ github.run_number }}
-          body: "بناء تلقائي لتطبيق MonolithBot المساعد الذكي الزجاجي (Android 13+)."
-          files: release_apk/MonolithBot-v1.0.${{ github.run_number }}.apk
+          body: "نسخة مضغوطة وخفيفة (ZIP) تحتوي على APK كامل المميزات لـ MonolithBot."
+          files: release_apk/MonolithBot-v1.0.${{ github.run_number }}.zip
