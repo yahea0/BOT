@@ -15,7 +15,7 @@ enum class ThinkingLevelOption(
 ) {
     MINIMAL("MINIMAL", "أدنى (Minimal)", "أسرع استجابة بأقل استهلاك للتفكير"),
     LOW("LOW", "منخفض (Low)", "تفكير سريع وموفر للحصة"),
-    MEDIUM("MEDIUM", "متوسط (Medium)", "توازن ممتاز بين السرعة والذكاء"),
+    MEDIUM("MEDIUM", "متوسط (Medium)", "توازن ممتاز بين السرعة والعمق"),
     HIGH("HIGH", "مرتفع (High)", "استنتاج عميق للمهام المعقدة"),
     XHIGH("XHIGH", "فائق (XHigh)", "أقصى عمق تفكير للتحليل المعقد");
 
@@ -240,5 +240,6 @@ data class PendingAttachment(
     val displayName: String,
     val mimeType: String,
     val sizeBytes: Long,
-    val isImage: Boolean
+    val isImage: Boolean,
+    val isPreparing: Boolean = false
 )
