@@ -26,6 +26,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -185,7 +186,6 @@ class AgentEngine(
                     speakResponse = bot.voiceRepliesEnabled
                 )
             } else {
-                // عند الضغط على إعادة المحاولة لرسالة النموذج، نحذفها ونعيد تنفيذ آخر رسالة مستخدم قبلها
                 messageDao.deleteById(message.id)
                 executeAgentLoop(
                     bot = bot,
@@ -335,7 +335,6 @@ class AgentEngine(
             var finalAnswerText = ""
             var lastRawParts = "[]"
 
-            // دعم المهام الطويلة جداً حتى 60 خطوة متسلسلة على الهاتف
             val maxAgentSteps = if (bot.phoneControlEnabled) 60 else 12
 
             for (step in 1..maxAgentSteps) {
@@ -343,9 +342,7 @@ class AgentEngine(
                     if (step == 1) "جاري التفكير والبث الحي..." else "الخطوة #$step من المهمة..."
                 )
 
-                // تقليم اللقطات القديمة لإبقاء حجم الطلب صغيراً جداً (~25KB) على الإنترنت الضعيف
                 val prunedContents = pruneOldInlineScreenshots(contentsMutable)
-
                 val priorThoughts = accumulatedThoughts.toString()
 
                 val result = geminiClient.generateTurnStreaming(
@@ -482,7 +479,6 @@ class AgentEngine(
                 voiceManager.speak(assistantMsg.text)
             }
 
-            // إرسال إشعار فوري عند جاهزية الرد خاصة إذا كان التطبيق في الخلفية
             AgentForegroundService.notifyTaskFinished(context, bot.name, assistantMsg.text)
 
             _state.value = _state.value.copy(
@@ -527,9 +523,6 @@ class AgentEngine(
         }
     }
 
-    /**
-     * يحذف لقطات الشاشة القديمة من الخطوات السابقة مع الإبقاء على آخر لقطتين فقط لتسريع النقل على النت الضعيف
-     */
     private fun pruneOldInlineScreenshots(contents: List<JsonElement>): JsonArray {
         val keepFromIdx = (contents.size - 3).coerceAtLeast(0)
         val result = contents.mapIndexed { idx, el ->
@@ -850,9 +843,6 @@ class AgentEngine(
         )
     }
 
-    /**
-     * ضغط لقطات الشاشة إلى WebP فائق الخفة (~15-25 KB) بوضوح ممتاز للنماذج وسرعة عالية للإنترنت الضعيف
-     */
     private fun bitmapToUltraCompactWebPBase64(bitmap: Bitmap): String {
         val maxDim = 640
         val w = bitmap.width
