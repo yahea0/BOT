@@ -21,11 +21,20 @@ class SmartKeyManager(
     private val selectionMutex = Mutex()
     private val roundRobinCursor = AtomicInteger(0)
 
-    // تتبع دقيق على مستوى (معرّف المفتاح + اسم النموذج) لأن حصة جيمناي تختلف من نموذج لآخر
+    // تتبع دقيق على مستوى (معرّف المفتاح + اسم النموذج) حتى لا يؤثر فشل نموذج مدفوع على بقية النماذج
     private val perKeyModelCooldown = ConcurrentHashMap<String, Long>()
     private val perKeyModelExhausted = ConcurrentHashMap<String, Boolean>()
+    private val keysWithoutNativeSearch = ConcurrentHashMap<Long, Boolean>()
 
     fun observeKeys(): Flow<List<ApiKeyEntity>> = apiKeyDao.observeAll()
+
+    fun isNativeSearchKnownUnsupported(keyId: Long): Boolean {
+        return keysWithoutNativeSearch[keyId] == true
+    }
+
+    fun markNativeSearchUnsupported(keyId: Long) {
+        keysWithoutNativeSearch[keyId] = true
+    }
 
     suspend fun importBulkKeys(rawInput: String): KeyImportResult {
         val extracted = extractKeysFromText(rawInput)
@@ -62,9 +71,6 @@ class SmartKeyManager(
         return matched.distinct()
     }
 
-    /**
-     * اختيار أذكى مفتاح متاح حالياً للنموذج المطلوب مع تدوير الحمل وتجنب المفاتيح المستنفدة أو في استراحة.
-     */
     suspend fun selectBestKey(
         modelId: String,
         excludedKeyIds: Set<Long> = emptySet()
@@ -75,9 +81,12 @@ class SmartKeyManager(
         val now = System.currentTimeMillis()
         val normalizedModel = modelId.removePrefix("models/").lowercase()
 
-        // تنشيط المفاتيح التي انتهت مدة استراحتها تلقائياً
+        // تنشيط أي مفتاح انتهت استراحته تلقائياً
         allKeys.forEach { key ->
-            if (key.status == KeyStatus.COOLDOWN_RPM.name && key.cooldownUntilMs <= now) {
+            if (key.status != KeyStatus.INVALID.name &&
+                key.status != KeyStatus.ACTIVE.name &&
+                key.cooldownUntilMs <= now
+            ) {
                 apiKeyDao.updateHealth(key.id, KeyStatus.ACTIVE.name, 0L, null)
             }
         }
@@ -89,34 +98,24 @@ class SmartKeyManager(
             if (perKeyModelExhausted[pairKey] == true) return@filter false
             val modelCd = perKeyModelCooldown[pairKey] ?: 0L
             if (modelCd > now) return@filter false
-            if (key.status == KeyStatus.EXHAUSTED_RPD.name && key.cooldownUntilMs > now) return@filter false
-            if (key.status == KeyStatus.COOLDOWN_RPM.name && key.cooldownUntilMs > now) return@filter false
             true
         }
 
         if (candidates.isNotEmpty()) {
-            // تفضيل المفاتيح ذات الحالة ACTIVE والأقل استخداماً مؤخراً مع Round-Robin متوازن
             val activeOnes = candidates.filter { it.status == KeyStatus.ACTIVE.name }
             val pool = activeOnes.ifEmpty { candidates }
             val sorted = pool.sortedWith(compareBy<ApiKeyEntity> { it.lastUsedAtMs }.thenBy { it.failCount })
             val index = Math.floorMod(roundRobinCursor.getAndIncrement(), sorted.size)
-            // اختيار متوازن بين الأقل استخداماً أو التدوير الدائري عند تساوي الاستخدام
             return if (sorted.first().lastUsedAtMs == 0L) sorted.first() else sorted[index.coerceAtMost(sorted.size - 1)]
         }
 
-        // إذا كانت كل المفاتيح في استراحة RPM مؤقتة لنفس النموذج، أرجع أقربها للتحرر
-        val cooldownCandidates = allKeys.filter { key ->
+        return allKeys.filter { key ->
             key.id !in excludedKeyIds &&
                 key.status != KeyStatus.INVALID.name &&
                 perKeyModelExhausted["${key.id}::$normalizedModel"] != true
         }.minByOrNull { key ->
-            maxOf(
-                key.cooldownUntilMs,
-                perKeyModelCooldown["${key.id}::$normalizedModel"] ?: 0L
-            )
+            perKeyModelCooldown["${key.id}::$normalizedModel"] ?: 0L
         }
-
-        return cooldownCandidates
     }
 
     suspend fun getShortestCooldownRemainingMs(modelId: String): Long {
@@ -126,10 +125,7 @@ class SmartKeyManager(
         val times = allKeys.mapNotNull { key ->
             if (key.status == KeyStatus.INVALID.name) return@mapNotNull null
             if (perKeyModelExhausted["${key.id}::$normalizedModel"] == true) return@mapNotNull null
-            val until = maxOf(
-                key.cooldownUntilMs,
-                perKeyModelCooldown["${key.id}::$normalizedModel"] ?: 0L
-            )
+            val until = perKeyModelCooldown["${key.id}::$normalizedModel"] ?: 0L
             if (until > now) until - now else 0L
         }
         return times.minOrNull() ?: 0L
@@ -161,55 +157,55 @@ class SmartKeyManager(
                 lower.contains("api_key_invalid") ||
                 lower.contains("api key not valid") ||
                 lower.contains("api key expired") ||
-                (httpCode == 403 && (lower.contains("leaked") || lower.contains("permission_denied") && lower.contains("disabled"))) -> {
+                (httpCode == 403 && (lower.contains("leaked") || (lower.contains("permission_denied") && lower.contains("disabled")))) -> {
                 apiKeyDao.updateHealth(key.id, KeyStatus.INVALID.name, Long.MAX_VALUE, "مفتاح غير صالح أو محظور ($httpCode)")
             }
 
             httpCode == 429 || lower.contains("resource_exhausted") || lower.contains("quota") -> {
+                val hasRetryDelay = extractRetryDelayMs(errorBody)
+                val isZeroQuotaOrTierBlocked = lower.contains("limit: 0") ||
+                    (!lower.contains("quotafailure") && !lower.contains("perminute") && !lower.contains("perday") && hasRetryDelay == null)
+
                 val isDaily = lower.contains("perday") ||
                     lower.contains("per_day") ||
-                    lower.contains("daily") ||
-                    lower.contains("limit: 0") ||
-                    lower.contains("free_tier") && lower.contains("day")
+                    lower.contains("requestsperday") ||
+                    (lower.contains("daily") && !lower.contains("perminute"))
 
-                if (isDaily) {
-                    perKeyModelExhausted[pairKey] = true
-                    // استراحة 6 ساعات على هذا النموذج أو للغد حتى تتجدد الحصة
-                    val sixHours = 6 * 60 * 60 * 1000L
-                    perKeyModelCooldown[pairKey] = now + sixHours
-                    apiKeyDao.updateHealth(
-                        key.id,
-                        KeyStatus.EXHAUSTED_RPD.name,
-                        now + sixHours,
-                        "نفدت الحصة اليومية على $normalizedModel"
-                    )
-                } else {
-                    val retryMs = extractRetryDelayMs(errorBody) ?: 62_000L
-                    perKeyModelCooldown[pairKey] = now + retryMs
-                    apiKeyDao.updateHealth(
-                        key.id,
-                        KeyStatus.COOLDOWN_RPM.name,
-                        now + retryMs,
-                        "حد السرعة (${retryMs / 1000}ث) على $normalizedModel"
-                    )
+                when {
+                    isZeroQuotaOrTierBlocked -> {
+                        // النموذج غير متاح للباقة المجانية على هذا المفتاح؛ لا نُفسد حالة المفتاح لبقية النماذج
+                        perKeyModelCooldown[pairKey] = now + 90_000L
+                    }
+                    isDaily -> {
+                        perKeyModelExhausted[pairKey] = true
+                        val sixHours = 6 * 60 * 60 * 1000L
+                        perKeyModelCooldown[pairKey] = now + sixHours
+                        apiKeyDao.updateHealth(
+                            key.id,
+                            KeyStatus.EXHAUSTED_RPD.name,
+                            now + sixHours,
+                            "نفدت الحصة اليومية على $normalizedModel"
+                        )
+                    }
+                    else -> {
+                        val retryMs = hasRetryDelay ?: 62_000L
+                        perKeyModelCooldown[pairKey] = now + retryMs
+                        apiKeyDao.updateHealth(
+                            key.id,
+                            KeyStatus.COOLDOWN_RPM.name,
+                            now + retryMs,
+                            "حد السرعة (${retryMs / 1000}ث) على $normalizedModel"
+                        )
+                    }
                 }
             }
 
             httpCode == 403 -> {
-                // غالباً صلاحية النموذج مدفوعة على هذا المشروع
-                val retryMs = 60 * 60 * 1000L
-                perKeyModelCooldown[pairKey] = now + retryMs
-                apiKeyDao.updateHealth(
-                    key.id,
-                    KeyStatus.COOLDOWN_RPM.name,
-                    now + retryMs,
-                    "النموذج غير مفعّل لهذا المفتاح (403)"
-                )
+                perKeyModelCooldown[pairKey] = now + 300_000L
             }
 
             httpCode >= 500 -> {
-                val retryMs = 15_000L
-                perKeyModelCooldown[pairKey] = now + retryMs
+                perKeyModelCooldown[pairKey] = now + 15_000L
             }
         }
     }
@@ -221,9 +217,22 @@ class SmartKeyManager(
         return (seconds + 2L).coerceIn(5L, 300L) * 1000L
     }
 
+    suspend fun clearExpiredAndTransientCooldownsOnBoot() {
+        val now = System.currentTimeMillis()
+        val all = apiKeyDao.getAllOnce()
+        for (key in all) {
+            if (key.status == KeyStatus.COOLDOWN_RPM.name ||
+                (key.status == KeyStatus.EXHAUSTED_RPD.name && key.cooldownUntilMs <= now)
+            ) {
+                apiKeyDao.updateHealth(key.id, KeyStatus.ACTIVE.name, 0L, null)
+            }
+        }
+    }
+
     suspend fun resetAllCooldowns() {
         perKeyModelCooldown.clear()
         perKeyModelExhausted.clear()
+        keysWithoutNativeSearch.clear()
         apiKeyDao.resetNonInvalidStatuses()
     }
 
@@ -234,13 +243,8 @@ class SmartKeyManager(
     suspend fun deleteAllKeys() {
         perKeyModelCooldown.clear()
         perKeyModelExhausted.clear()
+        keysWithoutNativeSearch.clear()
         apiKeyDao.deleteAll()
-    }
-
-    suspend fun getAnyValidKey(): ApiKeyEntity? {
-        val all = apiKeyDao.getAllOnce()
-        return all.firstOrNull { it.status == KeyStatus.ACTIVE.name }
-            ?: all.firstOrNull { it.status != KeyStatus.INVALID.name }
     }
 
     suspend fun getAllKeysOnce(): List<ApiKeyEntity> = apiKeyDao.getAllOnce()
