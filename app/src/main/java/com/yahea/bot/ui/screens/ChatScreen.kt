@@ -60,12 +60,14 @@ import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Psychology
+import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.RemoveRedEye
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.SmartToy
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -140,6 +142,7 @@ fun ChatScreen(viewModel: MainViewModel) {
     val accessibilityEnabled by viewModel.accessibilityEnabled.collectAsState()
     val overlayEnabled by viewModel.overlayEnabled.collectAsState()
     val batteryIgnored by viewModel.batteryOptimizationIgnored.collectAsState()
+    val googleLoggedIn by viewModel.googleAccountLoggedIn.collectAsState()
     val toastMsg by viewModel.toastMessage.collectAsState()
 
     var inputText by remember { mutableStateOf("") }
@@ -149,10 +152,12 @@ fun ChatScreen(viewModel: MainViewModel) {
     var showBotEditorDialog by remember { mutableStateOf<BotEntity?>(null) }
     var showNewBotDialog by remember { mutableStateOf(false) }
     var showPermissionsSheet by remember { mutableStateOf(false) }
+    var showGoogleLoginDialog by remember { mutableStateOf(false) }
+    var showTerminalWorkspaceDialog by remember { mutableStateOf(false) }
     var previewImageAttachment by remember { mutableStateOf<AttachmentItem?>(null) }
     var confirmDeleteMessage by remember { mutableStateOf<ChatMessageEntity?>(null) }
     var htmlPreviewData by remember { mutableStateOf<Pair<String, String>?>(null) }
-    var fullCodeData by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var fullCodeData by remember { mutableStateOf<Triple<String, String, String>?>(null) }
 
     val snackbarHostState = remember { SnackbarHostState() }
     val listState = rememberLazyListState()
@@ -242,6 +247,7 @@ fun ChatScreen(viewModel: MainViewModel) {
                         partialTranscript = partialTranscript,
                         isSpeaking = isSpeaking,
                         accessibilityEnabled = accessibilityEnabled,
+                        googleLoggedIn = googleLoggedIn,
                         onToggleLiveVision = { viewModel.toggleLiveVision() },
                         onCaptureScreenPrompt = {
                             viewModel.sendMessage(
@@ -250,6 +256,11 @@ fun ChatScreen(viewModel: MainViewModel) {
                             )
                             inputText = ""
                         },
+                        onOpenTerminal = {
+                            viewModel.refreshWorkspaceFiles()
+                            showTerminalWorkspaceDialog = true
+                        },
+                        onOpenGoogleLogin = { showGoogleLoginDialog = true },
                         onStop = { viewModel.stopAgentOrSpeech() },
                         onOpenPermissions = {
                             viewModel.refreshPermissionsState()
@@ -291,7 +302,11 @@ fun ChatScreen(viewModel: MainViewModel) {
                                             htmlPreviewData = title to html
                                         },
                                         onViewFullCode = { title, code ->
-                                            fullCodeData = title to code
+                                            val lang = if (title.contains("HTML", true)) "html" else "txt"
+                                            fullCodeData = Triple(title, lang, code)
+                                        },
+                                        onSaveCodeAsFile = { lang, code ->
+                                            viewModel.exportCodeBlockAsFile(lang, code)
                                         },
                                         onSaveAttachment = { att ->
                                             val saved = FileUtils.saveToDeviceDownloadsOrGallery(
@@ -321,7 +336,6 @@ fun ChatScreen(viewModel: MainViewModel) {
                                     )
                                 }
 
-                                // فقاعة البث الحي المباشر مثل AI Studio أثناء تفكير النموذج وتنفيذ الخطوات
                                 if (agentState.isRunning) {
                                     item(key = "live-streaming-preview") {
                                         LiveStreamingBubble(
@@ -341,7 +355,8 @@ fun ChatScreen(viewModel: MainViewModel) {
                                                 viewModel.showToast("تم نسخ الكود.")
                                             },
                                             onPreviewHtml = { html, title -> htmlPreviewData = title to html },
-                                            onViewFullCode = { title, code -> fullCodeData = title to code },
+                                            onViewFullCode = { title, code -> fullCodeData = Triple(title, "txt", code) },
+                                            onSaveCodeAsFile = { lang, code -> viewModel.exportCodeBlockAsFile(lang, code) },
                                             onStop = { viewModel.stopAgentOrSpeech() }
                                         )
                                     }
@@ -350,7 +365,6 @@ fun ChatScreen(viewModel: MainViewModel) {
                         }
                     }
 
-                    // شريط المرفقات الجاهزة مع مؤشر التحضير والتحميل
                     AnimatedVisibility(visible = pendingAttachments.isNotEmpty()) {
                         Row(
                             modifier = Modifier
@@ -432,7 +446,6 @@ fun ChatScreen(viewModel: MainViewModel) {
                         }
                     }
 
-                    // شريط الإدخال الزجاجي السفلي (يدعم الرسائل الطويلة جداً بسلاسة)
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -576,6 +589,7 @@ fun ChatScreen(viewModel: MainViewModel) {
             if (showKeysModelsSheet) {
                 KeysAndModelsSheet(
                     viewModel = viewModel,
+                    onOpenGoogleLogin = { showGoogleLoginDialog = true },
                     onDismiss = { showKeysModelsSheet = false }
                 )
             }
@@ -646,6 +660,26 @@ fun ChatScreen(viewModel: MainViewModel) {
                 )
             }
 
+            if (showGoogleLoginDialog) {
+                GoogleAccountLoginDialog(
+                    onDone = {
+                        viewModel.refreshGoogleAccountSession()
+                        showGoogleLoginDialog = false
+                        viewModel.showToast("تم حفظ جلسة حساب جوجل للبحث العالمي بنجاح.")
+                    },
+                    onDismiss = { showGoogleLoginDialog = false }
+                )
+            }
+
+            if (showTerminalWorkspaceDialog) {
+                WorkspaceTerminalDialog(
+                    viewModel = viewModel,
+                    onPreviewHtml = { title, html -> htmlPreviewData = title to html },
+                    onViewCode = { title, code -> fullCodeData = Triple(title, "txt", code) },
+                    onDismiss = { showTerminalWorkspaceDialog = false }
+                )
+            }
+
             previewImageAttachment?.let { att ->
                 ImageLightboxDialog(
                     attachment = att,
@@ -663,7 +697,6 @@ fun ChatScreen(viewModel: MainViewModel) {
                 )
             }
 
-            // نافذة تأكيد الحذف
             confirmDeleteMessage?.let { msgToDelete ->
                 DeleteConfirmDialog(
                     onConfirm = {
@@ -674,27 +707,28 @@ fun ChatScreen(viewModel: MainViewModel) {
                 )
             }
 
-            // نافذة معاينة صفحات HTML مباشرة داخل التطبيق
             htmlPreviewData?.let { (title, html) ->
                 HtmlPreviewDialog(
                     htmlContent = html,
                     title = title,
                     onOpenFullCode = {
                         htmlPreviewData = null
-                        fullCodeData = "كود $title كاملاً" to html
+                        fullCodeData = Triple("كود $title كاملاً", "html", html)
                     },
                     onDismiss = { htmlPreviewData = null }
                 )
             }
 
-            // نافذة عرض ونسخ الكود الكامل
-            fullCodeData?.let { (title, code) ->
+            fullCodeData?.let { (title, lang, code) ->
                 FullCodeDialog(
                     title = title,
                     code = code,
                     onCopy = {
                         FileUtils.copyToClipboard(context, title, code)
                         viewModel.showToast("تم نسخ الكود كاملاً.")
+                    },
+                    onSaveAsFile = {
+                        viewModel.exportCodeBlockAsFile(lang, code)
                     },
                     onDismiss = { fullCodeData = null }
                 )
@@ -745,6 +779,7 @@ private fun LiveStreamingBubble(
     onCopyCode: (String) -> Unit,
     onPreviewHtml: (String, String) -> Unit,
     onViewFullCode: (String, String) -> Unit,
+    onSaveCodeAsFile: (String, String) -> Unit,
     onStop: () -> Unit
 ) {
     Row(
@@ -758,7 +793,6 @@ private fun LiveStreamingBubble(
             modifier = Modifier.fillMaxWidth(0.95f)
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                // شريط الحالة الحي
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                     CircularProgressIndicator(
                         modifier = Modifier.size(14.dp),
@@ -787,7 +821,6 @@ private fun LiveStreamingBubble(
                     }
                 }
 
-                // عرض التفكير الحي ومباشرة أثناء كتابة النموذج له مثل AI Studio
                 if (liveThoughts.isNotBlank()) {
                     Column(
                         modifier = Modifier
@@ -812,7 +845,6 @@ private fun LiveStreamingBubble(
                     }
                 }
 
-                // عرض الخطوات المنفذة على الهاتف لحظة بلحظة
                 if (liveTools.isNotEmpty()) {
                     Column(
                         modifier = Modifier
@@ -828,9 +860,10 @@ private fun LiveStreamingBubble(
                             Spacer(Modifier.width(5.dp))
                             Text("الخطوات المنفذة (${liveTools.size}):", color = MonoColors.PureWhite, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                         }
-                        liveTools.forEachIndexed { idx, log ->
+                        liveTools.takeLast(12).forEachIndexed { idx, log ->
+                            val realNum = (liveTools.size - minOf(liveTools.size, 12)) + idx + 1
                             Text(
-                                text = "${idx + 1}. ${if (log.success) "✓" else "✕"} ${log.summary}",
+                                text = "$realNum. ${if (log.success) "✓" else "✕"} ${log.summary}",
                                 color = MonoColors.WhiteSecondary,
                                 fontSize = 11.sp
                             )
@@ -838,14 +871,14 @@ private fun LiveStreamingBubble(
                     }
                 }
 
-                // عرض الإجابة الحية وهي تتدفق كلمة بكلمة
                 if (liveAnswer.isNotBlank()) {
                     RichMessageContent(
                         rawText = liveAnswer,
                         onOpenUrl = onOpenUrl,
                         onCopyCode = onCopyCode,
                         onPreviewHtml = onPreviewHtml,
-                        onViewFullCode = onViewFullCode
+                        onViewFullCode = onViewFullCode,
+                        onSaveCodeAsFile = onSaveCodeAsFile
                     )
                 }
             }
@@ -869,21 +902,21 @@ private fun TopGlassBar(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 8.dp),
+            .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         GlassContainer(
             shape = RoundedCornerShape(18.dp),
             brightVariant = true,
-            padding = 10.dp,
+            padding = 9.dp,
             onClick = onOpenBots,
             modifier = Modifier.weight(1f)
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(
                     modifier = Modifier
-                        .size(30.dp)
+                        .size(28.dp)
                         .clip(CircleShape)
                         .background(MonoColors.PureWhite),
                     contentAlignment = Alignment.Center
@@ -892,15 +925,15 @@ private fun TopGlassBar(
                         Icons.Default.SmartToy,
                         contentDescription = null,
                         tint = MonoColors.PureBlack,
-                        modifier = Modifier.size(18.dp)
+                        modifier = Modifier.size(17.dp)
                     )
                 }
-                Spacer(Modifier.width(8.dp))
+                Spacer(Modifier.width(7.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = activeBot?.name ?: "Monolith BOT",
                         color = MonoColors.PureWhite,
-                        fontSize = 13.sp,
+                        fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -921,26 +954,26 @@ private fun TopGlassBar(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-                Icon(Icons.Default.ExpandMore, contentDescription = null, tint = MonoColors.WhiteSecondary, modifier = Modifier.size(18.dp))
+                Icon(Icons.Default.ExpandMore, contentDescription = null, tint = MonoColors.WhiteSecondary, modifier = Modifier.size(16.dp))
             }
         }
 
         GlassContainer(
             shape = CircleShape,
-            padding = 10.dp,
+            padding = 9.dp,
             onClick = onOpenBotSettings
         ) {
-            Icon(Icons.Default.Tune, contentDescription = "ذكاء النموذج", tint = MonoColors.PureWhite, modifier = Modifier.size(20.dp))
+            Icon(Icons.Default.Tune, contentDescription = "ذكاء النموذج", tint = MonoColors.PureWhite, modifier = Modifier.size(19.dp))
         }
 
         GlassContainer(
-            shape = RoundedCornerShape(16.dp),
+            shape = RoundedCornerShape(14.dp),
             brightVariant = totalKeysCount == 0,
-            padding = 10.dp,
+            padding = 9.dp,
             onClick = onOpenKeysModels
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Default.Key, contentDescription = "المفاتيح", tint = MonoColors.PureWhite, modifier = Modifier.size(18.dp))
+                Icon(Icons.Default.Key, contentDescription = "المفاتيح", tint = MonoColors.PureWhite, modifier = Modifier.size(17.dp))
                 Spacer(Modifier.width(4.dp))
                 Text(
                     text = "$activeKeysCount/$totalKeysCount",
@@ -954,23 +987,23 @@ private fun TopGlassBar(
         GlassContainer(
             shape = CircleShape,
             brightVariant = isHudRunning,
-            padding = 10.dp,
+            padding = 9.dp,
             onClick = onToggleHud
         ) {
-            Icon(Icons.Default.Layers, contentDescription = "نافذة عائمة", tint = MonoColors.PureWhite, modifier = Modifier.size(20.dp))
+            Icon(Icons.Default.Layers, contentDescription = "نافذة عائمة", tint = MonoColors.PureWhite, modifier = Modifier.size(19.dp))
         }
 
         GlassContainer(
             shape = CircleShape,
             brightVariant = accessibilityEnabled,
-            padding = 10.dp,
+            padding = 9.dp,
             onClick = onOpenPermissions
         ) {
             Icon(
                 if (accessibilityEnabled) Icons.Default.PhoneAndroid else Icons.Default.Settings,
                 contentDescription = "الصلاحيات",
                 tint = MonoColors.PureWhite,
-                modifier = Modifier.size(20.dp)
+                modifier = Modifier.size(19.dp)
             )
         }
     }
@@ -985,8 +1018,11 @@ private fun LiveStatusStrip(
     partialTranscript: String,
     isSpeaking: Boolean,
     accessibilityEnabled: Boolean,
+    googleLoggedIn: Boolean,
     onToggleLiveVision: () -> Unit,
     onCaptureScreenPrompt: () -> Unit,
+    onOpenTerminal: () -> Unit,
+    onOpenGoogleLogin: () -> Unit,
     onStop: () -> Unit,
     onOpenPermissions: () -> Unit
 ) {
@@ -1024,6 +1060,35 @@ private fun LiveStatusStrip(
             onClick = onCaptureScreenPrompt
         ) {
             Text("تحليل الشاشة الآن", color = MonoColors.PureWhite, fontSize = 11.sp)
+        }
+
+        GlassContainer(
+            shape = RoundedCornerShape(14.dp),
+            padding = 7.dp,
+            onClick = onOpenTerminal
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Default.Terminal, null, tint = MonoColors.PureWhite, modifier = Modifier.size(14.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("الطرفية والمشاريع", color = MonoColors.PureWhite, fontSize = 11.sp)
+            }
+        }
+
+        GlassContainer(
+            shape = RoundedCornerShape(14.dp),
+            brightVariant = googleLoggedIn,
+            padding = 7.dp,
+            onClick = onOpenGoogleLogin
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Default.Public, null, tint = MonoColors.PureWhite, modifier = Modifier.size(14.dp))
+                Spacer(Modifier.width(4.dp))
+                Text(
+                    if (googleLoggedIn) "بحث Google: بحسابك ✓" else "ربط حساب Google",
+                    color = MonoColors.PureWhite,
+                    fontSize = 11.sp
+                )
+            }
         }
 
         if (!accessibilityEnabled) {
@@ -1106,7 +1171,7 @@ private fun EmptyGlassWelcome(
         Spacer(Modifier.height(6.dp))
         Text(
             text = bot?.description?.ifBlank { null }
-                ?: "مساعد ذكي زجاجي يرى الشاشة لحظياً وينفذ مهامك على الهاتف كالإنسان.",
+                ?: "مساعد ذكي متكامل يرى الشاشة، يتحكم بالهاتف، يبرمج، ويبحث عبر Google العالمي.",
             color = MonoColors.WhiteSecondary,
             fontSize = 13.sp
         )
@@ -1136,7 +1201,7 @@ private fun EmptyGlassWelcome(
             "افتح الإعدادات وتحقق من اتصال الواي فاي" to false,
             "انظر للشاشة الآن وأخبرني ماذا يظهر عليها" to true,
             "صمم لي صفحة HTML للعبة تفاعلية رائعة" to false,
-            "أنشئ لي ملف PDF منظم لخطة يومية احترافية" to false
+            "أنشئ مشروعاً في مساحة العمل واختبره بالطرفية" to false
         )
         suggestions.forEach { (prompt, withScreen) ->
             GlassContainer(
@@ -1165,6 +1230,7 @@ private fun MessageGlassBubble(
     onCopyCode: (String) -> Unit,
     onPreviewHtml: (String, String) -> Unit,
     onViewFullCode: (String, String) -> Unit,
+    onSaveCodeAsFile: (String, String) -> Unit,
     onSaveAttachment: (AttachmentItem) -> Unit,
     onOpenAttachment: (AttachmentItem) -> Unit,
     onShareAttachment: (AttachmentItem) -> Unit,
@@ -1197,7 +1263,7 @@ private fun MessageGlassBubble(
             ),
             brightVariant = isUser,
             padding = 12.dp,
-            modifier = Modifier.widthIn(max = 340.dp)
+            modifier = Modifier.widthIn(max = 345.dp)
         ) {
             Column {
                 if (!isUser && !message.thoughtsText.isNullOrBlank()) {
@@ -1271,7 +1337,6 @@ private fun MessageGlassBubble(
                     Spacer(Modifier.height(6.dp))
                 }
 
-                // الصور والملفات المرفقة مع مؤشر التحميل/الرفع ومعاينة HTML
                 if (attachments.isNotEmpty()) {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         attachments.forEach { att ->
@@ -1418,14 +1483,14 @@ private fun MessageGlassBubble(
                     Spacer(Modifier.height(8.dp))
                 }
 
-                // عرض النص والروابط والأكواد بذكاء وفصل تام
                 if (message.text.isNotBlank()) {
                     RichMessageContent(
                         rawText = message.text,
                         onOpenUrl = onOpenUrl,
                         onCopyCode = onCopyCode,
                         onPreviewHtml = onPreviewHtml,
-                        onViewFullCode = onViewFullCode
+                        onViewFullCode = onViewFullCode,
+                        onSaveCodeAsFile = onSaveCodeAsFile
                     )
                 }
 
@@ -1455,7 +1520,6 @@ private fun MessageGlassBubble(
 
                 Spacer(Modifier.height(8.dp))
 
-                // تذييل كل رسالة: الوقت والتاريخ + إعادة الإرسال + نطق + نسخ + حذف (مع تأكيد)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
