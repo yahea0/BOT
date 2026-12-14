@@ -4,11 +4,17 @@ import android.annotation.SuppressLint
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
+import android.view.ViewGroup
+import android.webkit.CookieManager
+import android.webkit.WebChromeClient
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -36,10 +42,14 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -57,6 +67,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -70,10 +81,14 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.rememberAsyncImagePainter
@@ -89,6 +104,7 @@ import com.yahea.bot.ui.theme.GlassContainer
 import com.yahea.bot.ui.theme.GlassPrimaryButton
 import com.yahea.bot.ui.theme.GlassSecondaryButton
 import com.yahea.bot.ui.theme.MonoColors
+import com.yahea.bot.utils.FileUtils
 import java.io.File
 import java.text.NumberFormat
 import java.util.Locale
@@ -109,6 +125,7 @@ private fun monoFieldColors() = OutlinedTextFieldDefaults.colors(
 @Composable
 fun KeysAndModelsSheet(
     viewModel: MainViewModel,
+    onOpenGoogleLogin: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val apiKeys by viewModel.apiKeys.collectAsState()
@@ -116,6 +133,7 @@ fun KeysAndModelsSheet(
     val isFetching by viewModel.isFetchingModels.collectAsState()
     val isTesting by viewModel.isTestingKeys.collectAsState()
     val currentRelay by viewModel.customRelayUrl.collectAsState()
+    val googleLoggedIn by viewModel.googleAccountLoggedIn.collectAsState()
 
     var bulkKeysInput by remember { mutableStateOf("") }
     var modelSearch by remember { mutableStateOf("") }
@@ -141,7 +159,7 @@ fun KeysAndModelsSheet(
                 .padding(horizontal = 16.dp, vertical = 8.dp)
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                Text("مفاتيح Gemini والنماذج والاتصال", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = MonoColors.PureWhite)
+                Text("مفاتيح Gemini والنماذج والبحث", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = MonoColors.PureWhite)
                 Spacer(Modifier.weight(1f))
                 IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, null, tint = MonoColors.PureWhite) }
             }
@@ -182,7 +200,7 @@ fun KeysAndModelsSheet(
                     modifier = Modifier.weight(1f)
                 ) {
                     Text(
-                        "السرعة/الوسيط",
+                        "Google والسرعة",
                         color = MonoColors.PureWhite,
                         fontWeight = FontWeight.Bold,
                         fontSize = 12.sp,
@@ -393,17 +411,46 @@ fun KeysAndModelsSheet(
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         GlassContainer(brightVariant = true, padding = 14.dp, modifier = Modifier.fillMaxWidth()) {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(Icons.Default.Public, null, tint = MonoColors.PureWhite, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("البحث العالمي عبر حسابك في Google", color = MonoColors.PureWhite, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                }
+                                Text(
+                                    if (googleLoggedIn) {
+                                        "حالة الجلسة: حسابك الشخصي مرتبط بنجاح ✓ يستخدم المساعد متصفح Google المدمج بجلسة حسابك للبحث بلا قيود."
+                                    } else {
+                                        "سجّل الدخول بحسابك الشخصي في Google لكي يبحث المساعد عبر محرك بحث Google العالمي مباشرة باسم جلستك ودون حظر."
+                                    },
+                                    color = MonoColors.WhiteSecondary,
+                                    fontSize = 12.sp
+                                )
+                                GlassPrimaryButton(
+                                    onClick = onOpenGoogleLogin,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        if (googleLoggedIn) "إدارة / تحديث جلسة Google" else "تسجيل الدخول بحساب Google للبحث",
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 12.sp
+                                    )
+                                }
+                            }
+                        }
+
+                        GlassContainer(padding = 14.dp, modifier = Modifier.fillMaxWidth()) {
                             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Icon(Icons.Default.Speed, null, tint = MonoColors.PureWhite, modifier = Modifier.size(18.dp))
                                     Spacer(Modifier.width(8.dp))
-                                    Text("مسرّع الشبكات الضعيفة المدمج (نشط تلقائياً)", color = MonoColors.PureWhite, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                    Text("مسرّع الشبكات الضعيفة المدمج (نشط دائماً)", color = MonoColors.PureWhite, fontWeight = FontWeight.Bold, fontSize = 13.sp)
                                 }
                                 Text(
-                                    "• ضغط لقطات الشاشة بتقنية WebP فائقة الخفة (~20KB) بدلاً من 300KB.\n" +
-                                        "• حذف اللقطات القديمة تلقائياً في الخطوات المتكررة.\n" +
-                                        "• تفضيل اتصال HTTP/2 + IPv4 FastDNS لمنع تأخر استجابة الشبكة.\n" +
-                                        "• بث حي SSE للردود والتفكير بدون انتظار اكتمال الإجابة.",
+                                    "• إشارات Ping كل 15 ثانية لمنع انقطاع البث على راوترات الـ 3G.\n" +
+                                        "• استئناف وإكمال تلقائي صامت عند تقطّع الردود أو كتابة آلاف الأسطر.\n" +
+                                        "• ضغط لقطات الشاشة بتقنية WebP (~20KB) مع حذف القديم تلقائياً.\n" +
+                                        "• تفضيل IPv4 FastDNS + HTTP/2 لتسريع التبادل.",
                                     color = MonoColors.WhiteSecondary,
                                     fontSize = 12.sp,
                                     lineHeight = 18.sp
@@ -414,11 +461,6 @@ fun KeysAndModelsSheet(
                         GlassContainer(padding = 14.dp, modifier = Modifier.fillMaxWidth()) {
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Text("وسيط تسريع اختياري (Cloudflare Worker / Edge Relay)", color = MonoColors.PureWhite, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                                Text(
-                                    "إذا أنشأت وسيط Cloudflare Worker خاصاً بك لنقل البيانات بين هاتفك وجوجل بأقصى سرعة، ضع رابطه هنا (اتركه فارغاً للاتصال المباشر المسرّع):",
-                                    color = MonoColors.WhiteSecondary,
-                                    fontSize = 11.sp
-                                )
                                 OutlinedTextField(
                                     value = relayInput,
                                     onValueChange = { relayInput = it },
@@ -443,6 +485,205 @@ fun KeysAndModelsSheet(
                                     ) {
                                         Text("اتصال مباشر", fontSize = 12.sp)
                                     }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+fun GoogleAccountLoginDialog(
+    onDone: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        GlassContainer(
+            shape = RoundedCornerShape(22.dp),
+            padding = 12.dp,
+            modifier = Modifier
+                .fillMaxWidth(0.96f)
+                .fillMaxSize(0.92f)
+        ) {
+            Column(modifier = Modifier.fillMaxSize()) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 8.dp)
+                ) {
+                    Text(
+                        text = "ربط حساب Google للبحث",
+                        color = MonoColors.PureWhite,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                    GlassPrimaryButton(onClick = {
+                        CookieManager.getInstance().flush()
+                        onDone()
+                    }) {
+                        Text("تم الحفظ ✓", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Default.Close, "إغلاق", tint = MonoColors.PureWhite)
+                    }
+                }
+
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color.White)
+                ) {
+                    AndroidView(
+                        modifier = Modifier.fillMaxSize(),
+                        factory = { ctx ->
+                            val cm = CookieManager.getInstance()
+                            cm.setAcceptCookie(true)
+                            WebView(ctx).apply {
+                                layoutParams = ViewGroup.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.MATCH_PARENT
+                                )
+                                cm.setAcceptThirdPartyCookies(this, true)
+                                settings.javaScriptEnabled = true
+                                settings.domStorageEnabled = true
+                                settings.userAgentString =
+                                    "Mozilla/5.0 (Linux; Android 13; RMX3363) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+                                webChromeClient = WebChromeClient()
+                                webViewClient = WebViewClient()
+                                loadUrl("https://accounts.google.com/ServiceLogin?continue=https://www.google.com")
+                            }
+                        }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun WorkspaceTerminalDialog(
+    viewModel: MainViewModel,
+    onPreviewHtml: (title: String, html: String) -> Unit,
+    onViewCode: (title: String, code: String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val files by viewModel.workspaceFiles.collectAsState()
+    val termOut by viewModel.terminalOutput.collectAsState()
+    val isRunning by viewModel.isRunningTerminal.collectAsState()
+    var cmdInput by remember { mutableStateOf("") }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        GlassContainer(
+            shape = RoundedCornerShape(22.dp),
+            padding = 14.dp,
+            modifier = Modifier
+                .fillMaxWidth(0.95f)
+                .fillMaxSize(0.88f)
+        ) {
+            Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Default.Terminal, null, tint = MonoColors.PureWhite, modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("الطرفية ومساحة عمل المشاريع", color = MonoColors.PureWhite, fontWeight = FontWeight.Bold, fontSize = 15.sp, modifier = Modifier.weight(1f))
+                    IconButton(onClick = { viewModel.refreshWorkspaceFiles() }) {
+                        Icon(Icons.Default.Refresh, "تحديث", tint = MonoColors.PureWhite)
+                    }
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Default.Close, "إغلاق", tint = MonoColors.PureWhite)
+                    }
+                }
+
+                // تنفيذ أمر طرفية مباشر
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = cmdInput,
+                            onValueChange = { cmdInput = it },
+                            label = { Text("Shell command (ls, uname -a, ...)") },
+                            singleLine = true,
+                            colors = monoFieldColors(),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.weight(1f)
+                        )
+                        GlassPrimaryButton(
+                            onClick = {
+                                viewModel.runQuickTerminalCommand(cmdInput)
+                                cmdInput = ""
+                            },
+                            enabled = cmdInput.isNotBlank() && !isRunning
+                        ) {
+                            if (isRunning) {
+                                CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp, color = MonoColors.PureBlack)
+                            } else {
+                                Text("Run", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                            }
+                        }
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(145.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0xF5050505))
+                            .border(1.dp, MonoColors.BorderSoft, RoundedCornerShape(12.dp))
+                            .verticalScroll(rememberScrollState())
+                            .padding(10.dp)
+                    ) {
+                        Text(
+                            text = termOut,
+                            color = MonoColors.PureWhite,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp
+                        )
+                    }
+                }
+
+                Text("ملفات مساحة العمل (${files.size}):", color = MonoColors.WhiteSecondary, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+
+                LazyColumn(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    items(files, key = { it.absolutePath }) { f ->
+                        val isHtml = f.name.endsWith(".html", true) || f.name.endsWith(".htm", true)
+                        GlassContainer(padding = 10.dp, modifier = Modifier.fillMaxWidth()) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(f.name, color = MonoColors.PureWhite, fontWeight = FontWeight.Bold, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(FileUtils.formatFileSize(f.length()), color = MonoColors.WhiteMuted, fontSize = 10.sp)
+                                }
+                                if (isHtml) {
+                                    IconButton(onClick = {
+                                        val txt = FileUtils.readFileTextSafe(f.absolutePath)
+                                        if (txt.isNotBlank()) onPreviewHtml(f.name, txt)
+                                    }) {
+                                        Icon(Icons.Default.PlayArrow, "معاينة", tint = MonoColors.PureWhite)
+                                    }
+                                }
+                                IconButton(onClick = {
+                                    val txt = FileUtils.readFileTextSafe(f.absolutePath)
+                                    onViewCode(f.name, txt)
+                                }) {
+                                    Icon(Icons.Default.Download, "عرض الكود", tint = MonoColors.PureWhite, modifier = Modifier.size(18.dp))
+                                }
+                                IconButton(onClick = { viewModel.deleteWorkspaceFile(f) }) {
+                                    Icon(Icons.Default.Delete, "حذف", tint = MonoColors.WhiteSecondary, modifier = Modifier.size(18.dp))
                                 }
                             }
                         }
@@ -691,7 +932,6 @@ fun BotEditorDialog(
                     }
                 }
 
-                // قسم ذكاء النموذج الأصلي (يظهر فقط إذا دعم النموذج التفكير حقيقةً)
                 if (thinkingSpec.type == ThinkingSupportType.LEVEL && thinkingSpec.supportedLevels.isNotEmpty()) {
                     HorizontalDivider(color = MonoColors.BorderHairline)
                     Text("مستوى ذكاء النموذج (Thinking Level)", color = MonoColors.PureWhite, fontWeight = FontWeight.Bold, fontSize = 13.sp)
@@ -759,7 +999,6 @@ fun BotEditorDialog(
                     SwitchRow("إظهار ملخص التفكير الداخلي", includeThoughts) { includeThoughts = it }
                 }
 
-                // تحديد سياق النموذج حتى مليون توكن
                 HorizontalDivider(color = MonoColors.BorderHairline)
                 Text(
                     "سياق الذاكرة المرسلة (Context Window): ${NumberFormat.getNumberInstance(Locale.US).format(contextTokens)} توكن",
@@ -994,7 +1233,7 @@ fun PermissionsSetupSheet(
             }
 
             Text(
-                "ملاحظة لهاتف Realme GT Master Edition: لتفعيل التحكم بالهاتف، افتح معلومات التطبيق > الثلاث نقاط بالأعلى > السماح بالإعدادات المقيدة، وفعّل التشغيل التلقائي (Auto Launch) في الخلفية.",
+                "ملاحظة لهاتف Realme GT Master Edition: لتفعيل التحكم بالهاتف، افتح معلومات التطبيق > الثلاث نقاط بالأعلى > السماح بالإعدادات المقيدة، وفعّل التشغيل التلقائي في الخلفية.",
                 color = MonoColors.WhiteMuted,
                 fontSize = 11.sp
             )
