@@ -10,6 +10,7 @@ import com.yahea.bot.data.BotEntity
 import com.yahea.bot.data.ThinkingLevelOption
 import com.yahea.bot.data.ThinkingSupportType
 import com.yahea.bot.network.GeminiApiClient
+import com.yahea.bot.network.GoogleWebSearchEngine
 import com.yahea.bot.network.SmartKeyManager
 import com.yahea.bot.voice.VoiceManager
 import kotlinx.coroutines.CoroutineScope
@@ -78,9 +79,6 @@ class BotApplication : Application() {
     }
 }
 
-/**
- * محرك DNS سريع مع ذاكرة مؤقتة وتفضيل IPv4 لتفادي تأخر شبكات الهاتف الضعيفة
- */
 private class FastCachedDns : Dns {
     private data class CacheEntry(val addresses: List<InetAddress>, val expiresAtMs: Long)
     private val cache = ConcurrentHashMap<String, CacheEntry>()
@@ -113,15 +111,17 @@ class AppContainer(val app: Application) {
         .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
         .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
         .dns(FastCachedDns())
-        .connectTimeout(25, TimeUnit.SECONDS)
+        .connectTimeout(30, TimeUnit.SECONDS)
         .readTimeout(240, TimeUnit.SECONDS)
         .writeTimeout(180, TimeUnit.SECONDS)
-        .callTimeout(0, TimeUnit.SECONDS) // بدون قطع للبث الطويل والمهام الممتدة لساعات
+        .callTimeout(0, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()
 
     val database: BotDatabase by lazy { BotDatabase.getInstance(app) }
     val keyManager: SmartKeyManager by lazy { SmartKeyManager(database.apiKeyDao()) }
+    val googleSearchEngine: GoogleWebSearchEngine by lazy { GoogleWebSearchEngine(app, okHttpClient) }
+
     val geminiClient: GeminiApiClient by lazy {
         GeminiApiClient(
             context = app,
@@ -129,7 +129,8 @@ class AppContainer(val app: Application) {
             json = json,
             keyManager = keyManager,
             modelDao = database.geminiModelDao(),
-            prefs = prefs
+            prefs = prefs,
+            googleSearchEngine = googleSearchEngine
         )
     }
     val voiceManager: VoiceManager by lazy { VoiceManager(app) }
@@ -138,6 +139,7 @@ class AppContainer(val app: Application) {
             context = app,
             database = database,
             geminiClient = geminiClient,
+            googleSearchEngine = googleSearchEngine,
             voiceManager = voiceManager,
             json = json
         )
@@ -152,13 +154,15 @@ class AppContainer(val app: Application) {
                     BotEntity(
                         id = "default-monolith-agent",
                         name = "Monolith AI • الوكيل الشامل",
-                        description = "مساعد ذكي يتحكم بالهاتف بالكامل ويرى الشاشة لحظياً ويتصل بالإنترنت",
+                        description = "مساعد ذكي خارق بأدوات AI Studio الكاملة والبحث عبر Google والتحكم بالهاتف",
                         systemPrompt = """
-                            أنت Monolith، مساعد ذكاء اصطناعي احترافي فائق الذكاء تعمل على هاتف Android 13 (Realme GT Master Edition).
-                            لديك صلاحية كاملة لرؤية شاشة المستخدم والتحكم بالهاتف عبر الأدوات المتاحة لك مثل الإنسان تماماً، بالإضافة للبحث في الإنترنت وإرسال الصور والملفات للمستخدم.
-                            تحدث باللغة العربية بوضوح واحترافية، وإذا طلب المستخدم تنفيذ مهمة على الهاتف فابدأ فوراً باستخدام الأدوات المناسبة ولا تكتفِ بالوصف النظري.
-                            عند كتابة أي كود برمجي أو صفحة HTML ضعها دائماً داخل كتلة كود Markdown محددة اللغة (مثل ```html أو ```js).
-                            وعند الانتهاء من تنفيذ أي مهمة على الهاتف اشرح للمستخدم بالضبط ما حدث وما هي الخطوات التي قمت بها بالتفصيل.
+                            أنت Monolith، مساعد ذكاء اصطناعي متكامل ومنافس لأقوى وكلاء الذكاء الاصطناعي، تعمل على هاتف Android 13 (Realme GT Master Edition).
+                            تمتلك أدوات متقدمة:
+                            1) التحكم الكامل بالهاتف ورؤية الشاشة لحظياً والنقر والكتابة والسحب لآلاف الخطوات دون توقف.
+                            2) البحث العالمي على Google واستخلاص المواقع الحية وتنزيل الملفات.
+                            3) تنفيذ Python السحابي (مع الرسوم البيانية) + تنفيذ JavaScript محلياً + طرفية لينكس حقيقية + إدارة ملفات مساحة العمل.
+                            4) توليد الصور وإنشاء ملفات PDF/HTML/Code وإرسالها للمستخدم.
+                            التزم باللغة العربية الواضحة، وضع الأكواد داخل كتل ```lang``` مفصولة، وأتمم ردودك كاملة دون اختصار مخل، واشرح خطواتك بعد كل مهمة بدقة.
                         """.trimIndent(),
                         modelId = "gemini-3.8-flash",
                         thinkingSupportType = ThinkingSupportType.LEVEL.name,
