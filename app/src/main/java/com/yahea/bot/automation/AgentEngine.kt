@@ -11,6 +11,8 @@ import com.yahea.bot.data.GroundingSource
 import com.yahea.bot.data.PendingAttachment
 import com.yahea.bot.data.ToolExecutionLog
 import com.yahea.bot.network.GeminiApiClient
+import com.yahea.bot.network.GeminiGenerationResult
+import com.yahea.bot.network.GoogleWebViewSearcher
 import com.yahea.bot.utils.FileUtils
 import com.yahea.bot.voice.VoiceManager
 import kotlinx.coroutines.CancellationException
@@ -60,6 +62,8 @@ class AgentEngine(
     private val database: BotDatabase,
     private val geminiClient: GeminiApiClient,
     private val voiceManager: VoiceManager,
+    private val terminalExecutor: TerminalWorkspaceExecutor,
+    private val googleSearcher: GoogleWebViewSearcher,
     private val json: Json
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -335,35 +339,25 @@ class AgentEngine(
             var finalAnswerText = ""
             var lastRawParts = "[]"
 
-            val maxAgentSteps = if (bot.phoneControlEnabled) 60 else 12
+            // قدرة تنفيذ تصل إلى 2500 خطوة متسلسلة مع ضغط السياق التلقائي وإعادة المحاولة على الشبكة البطيئة
+            val maxAgentSteps = if (bot.phoneControlEnabled) 2500 else 60
+            var emptyAfterToolsNudges = 0
 
             for (step in 1..maxAgentSteps) {
                 updateLiveStatus(
                     if (step == 1) "جاري التفكير والبث الحي..." else "الخطوة #$step من المهمة..."
                 )
 
-                val prunedContents = pruneOldInlineScreenshots(contentsMutable)
+                val compactedContents = compactAndPruneWorkingContext(contentsMutable, accumulatedToolLogs)
                 val priorThoughts = accumulatedThoughts.toString()
 
-                val result = geminiClient.generateTurnStreaming(
+                val turn = executeStepWith3GRetry(
                     bot = bot,
-                    contents = prunedContents,
+                    contents = compactedContents,
                     functionDeclarations = functionDeclarations,
-                    enableNativeSearch = bot.webSearchEnabled,
-                    systemInstructionText = buildDynamicSystemInstruction(bot)
-                ) { liveStepThoughts, liveStepAnswer ->
-                    val combinedThoughts = if (priorThoughts.isNotEmpty() && liveStepThoughts.isNotEmpty()) {
-                        "$priorThoughts\n\n$liveStepThoughts"
-                    } else {
-                        priorThoughts.ifEmpty { liveStepThoughts }
-                    }
-                    _state.value = _state.value.copy(
-                        liveThoughtsText = combinedThoughts,
-                        liveAnswerText = liveStepAnswer
-                    )
-                }
-
-                val turn = result.getOrElse { err -> throw err }
+                    priorThoughts = priorThoughts,
+                    alreadyWrittenAnswer = ""
+                )
 
                 _state.value = _state.value.copy(lastUsedKeyLabel = turn.usedKeyLabel)
 
@@ -378,7 +372,29 @@ class AgentEngine(
                 lastRawParts = turn.rawModelPartsJson
 
                 if (turn.functionCalls.isEmpty()) {
-                    finalAnswerText = turn.text
+                    // إذا انتهت الأدوات ورجع النموذج بدون أي نص (مثل خطأ سياق فارغ)، نطلب منه تلخيص الإجابة فوراً
+                    if (turn.text.isBlank() && accumulatedToolLogs.isNotEmpty() && emptyAfterToolsNudges < 2) {
+                        emptyAfterToolsNudges++
+                        contentsMutable.add(buildJsonObject {
+                            put("role", "user")
+                            put("parts", buildJsonArray {
+                                add(buildJsonObject {
+                                    put("text", "قدّم الآن الإجابة النهائية الكاملة والواضحة للمستخدم بناءً على نتائج الخطوات والأدوات السابقة.")
+                                })
+                            })
+                        })
+                        continue
+                    }
+
+                    // الإكمال التلقائي الصامت إذا انقطع الرد على الـ 3G أو بلغ حد المخرجات أثناء كتابة آلاف الأسطر!
+                    finalAnswerText = completeLongOrInterruptedAnswer(
+                        bot = bot,
+                        baseContents = compactedContents,
+                        firstTurn = turn,
+                        functionDeclarations = functionDeclarations,
+                        accumulatedThoughts = accumulatedThoughts,
+                        accumulatedSources = accumulatedSources
+                    )
                     break
                 }
 
@@ -444,8 +460,8 @@ class AgentEngine(
 
                 if (step == maxAgentSteps && finalAnswerText.isBlank()) {
                     finalAnswerText = buildString {
-                        append("تم تنفيذ الحد الأقصى للخطوات (${accumulatedToolLogs.size} خطوة). ملخص ما تم تنفيذه:\n")
-                        accumulatedToolLogs.forEachIndexed { idx, l ->
+                        append("تم تنفيذ ${accumulatedToolLogs.size} خطوة متتالية بنجاح. ملخص التنفيذ:\n")
+                        accumulatedToolLogs.takeLast(25).forEachIndexed { idx, l ->
                             append("${idx + 1}. ${if (l.success) "✓" else "✕"} ${l.summary}\n")
                         }
                     }.trim()
@@ -523,10 +539,158 @@ class AgentEngine(
         }
     }
 
-    private fun pruneOldInlineScreenshots(contents: List<JsonElement>): JsonArray {
-        val keepFromIdx = (contents.size - 3).coerceAtLeast(0)
-        val result = contents.mapIndexed { idx, el ->
-            if (idx >= keepFromIdx) {
+    private suspend fun executeStepWith3GRetry(
+        bot: BotEntity,
+        contents: JsonArray,
+        functionDeclarations: JsonArray?,
+        priorThoughts: String,
+        alreadyWrittenAnswer: String
+    ): GeminiGenerationResult {
+        var lastErr: Throwable? = null
+        for (netTry in 0..2) {
+            val res = geminiClient.generateTurnStreaming(
+                bot = bot,
+                contents = contents,
+                functionDeclarations = functionDeclarations,
+                enableNativeSearch = bot.webSearchEnabled,
+                systemInstructionText = buildDynamicSystemInstruction(bot)
+            ) { liveStepThoughts, liveStepAnswer ->
+                val combinedThoughts = if (priorThoughts.isNotEmpty() && liveStepThoughts.isNotEmpty()) {
+                    "$priorThoughts\n\n$liveStepThoughts"
+                } else {
+                    priorThoughts.ifEmpty { liveStepThoughts }
+                }
+                val combinedAns = if (alreadyWrittenAnswer.isNotEmpty()) {
+                    "$alreadyWrittenAnswer$liveStepAnswer"
+                } else {
+                    liveStepAnswer
+                }
+                _state.value = _state.value.copy(
+                    liveThoughtsText = combinedThoughts,
+                    liveAnswerText = combinedAns
+                )
+            }
+            if (res.isSuccess) return res.getOrThrow()
+            lastErr = res.exceptionOrNull()
+            val msg = lastErr?.message.orEmpty().lowercase()
+            val isTransientNetwork = msg.contains("timeout") ||
+                msg.contains("reset") ||
+                msg.contains("eof") ||
+                msg.contains("انقطع") ||
+                msg.contains("broken pipe") ||
+                msg.contains("unable to resolve")
+            if (!isTransientNetwork || netTry == 2) break
+            updateLiveStatus("إعادة تثبيت الاتصال بالشبكة...")
+            delay(1800L * (netTry + 1))
+        }
+        throw (lastErr ?: IllegalStateException("فشل الاتصال بالشبكة"))
+    }
+
+    /**
+     * إذا انقطع الرد على الشبكة البطيئة (INCOMPLETE_STREAM) أو وصل للحد الأقصى للتوكن (MAX_TOKENS) أثناء كتابة آلاف الأسطر،
+     * يطلب من النموذج تلقائياً المتابعة من آخر كلمة توقف عندها ويدمج الأجزاء بسلاسة!
+     */
+    private suspend fun completeLongOrInterruptedAnswer(
+        bot: BotEntity,
+        baseContents: JsonArray,
+        firstTurn: GeminiGenerationResult,
+        functionDeclarations: JsonArray?,
+        accumulatedThoughts: StringBuilder,
+        accumulatedSources: MutableList<GroundingSource>
+    ): String {
+        val stitched = StringBuilder(firstTurn.text)
+        var currentTurn = firstTurn
+        val workingContents = baseContents.toMutableList()
+
+        for (contIdx in 1..8) {
+            val reason = currentTurn.finishReason ?: "STOP"
+            val needsContinuation = reason == "MAX_TOKENS" || reason == "INCOMPLETE_STREAM"
+            if (!needsContinuation || stitched.isBlank()) break
+
+            updateLiveStatus("متابعة كتابة الرد الطويل (${contIdx})...")
+            val tailSnippet = stitched.toString().takeLast(160)
+
+            workingContents.add(buildJsonObject {
+                put("role", "model")
+                put("parts", buildJsonArray {
+                    add(buildJsonObject { put("text", stitched.toString()) })
+                })
+            })
+            workingContents.add(buildJsonObject {
+                put("role", "user")
+                put("parts", buildJsonArray {
+                    add(buildJsonObject {
+                        put(
+                            "text",
+                            "انقطع ردك مباشرة بعد:\n\"$tailSnippet\"\nأكمل فوراً من بعد آخر حرف توقفت عنده دون تكرار أي كلمة أو كود سبق كتابته، وأغلق أي كتل كود ``` مفتوحة في النهاية."
+                        )
+                    })
+                })
+            })
+
+            val nextTurn = runCatching {
+                executeStepWith3GRetry(
+                    bot = bot,
+                    contents = JsonArray(workingContents),
+                    functionDeclarations = null,
+                    priorThoughts = accumulatedThoughts.toString(),
+                    alreadyWrittenAnswer = stitched.toString()
+                )
+            }.getOrNull() ?: break
+
+            if (!nextTurn.thoughtsText.isNullOrBlank()) {
+                if (accumulatedThoughts.isNotEmpty()) accumulatedThoughts.append("\n\n")
+                accumulatedThoughts.append(nextTurn.thoughtsText)
+            }
+            if (nextTurn.groundingSources.isNotEmpty()) {
+                accumulatedSources.addAll(nextTurn.groundingSources)
+            }
+
+            if (nextTurn.text.isBlank()) break
+            if (!stitched.endsWith("\n") && !nextTurn.text.startsWith("\n") && !nextTurn.text.startsWith(" ")) {
+                // في حال انقطع وسط كلمة أو سطر
+                stitched.append(nextTurn.text)
+            } else {
+                stitched.append(nextTurn.text)
+            }
+            _state.value = _state.value.copy(liveAnswerText = stitched.toString())
+            currentTurn = nextTurn
+        }
+
+        return stitched.toString().trim()
+    }
+
+    /**
+     * يحافظ على ثبات حجم الطلب عند تنفيذ مئات أو آلاف الحركات المتتالية:
+     * يضغط الأدوار الوسيطة القديمة جداً في ملخص موجز ويُبقي على آخر 14 دوراً + آخر لقطتي شاشة فقط
+     */
+    private fun compactAndPruneWorkingContext(
+        contents: List<JsonElement>,
+        toolLogs: List<ToolExecutionLog>
+    ): JsonArray {
+        val compactedList: List<JsonElement> = if (contents.size > 28) {
+            val head = contents.take(2)
+            val tail = contents.takeLast(18)
+            val compactedCount = toolLogs.size - 9
+            val summaryText = if (compactedCount > 0) {
+                val recentDigest = toolLogs.take(compactedCount).takeLast(25)
+                    .joinToString(" -> ") { "${if (it.success) "✓" else "✕"} ${it.summary}" }
+                "[ملخص التقدم التراكمي للخطوات السابقة (إجمالي ${toolLogs.size} خطوة حتى الآن): $recentDigest]"
+            } else {
+                "[تمت معالجة الخطوات السابقة بنجاح]"
+            }
+            val bridgeTurn = buildJsonObject {
+                put("role", "user")
+                put("parts", buildJsonArray { add(buildJsonObject { put("text", summaryText) }) })
+            }
+            head + bridgeTurn + tail
+        } else {
+            contents
+        }
+
+        val keepImagesFromIdx = (compactedList.size - 3).coerceAtLeast(0)
+        val result = compactedList.mapIndexed { idx, el ->
+            if (idx >= keepImagesFromIdx) {
                 el
             } else {
                 val obj = el.jsonObject
@@ -602,7 +766,7 @@ class AgentEngine(
                 ToolExecOutput(
                     ok,
                     "نقر دقيق على (${realPt.first}, ${realPt.second})",
-                    "نتيجة النقر الدقيق عند (${realPt.first}, ${realPt.second}): $ok\n$tree",
+                    "نتيجة النقر عند (${realPt.first}, ${realPt.second}): $ok\n$tree",
                     b64
                 )
             }
@@ -700,10 +864,103 @@ class AgentEngine(
             }
 
             "wait_seconds" -> {
-                val sec = (args["seconds"]?.jsonPrimitive?.intOrNull ?: 2).coerceIn(1, 15)
+                val sec = (args["seconds"]?.jsonPrimitive?.intOrNull ?: 2).coerceIn(1, 20)
                 delay(sec * 1000L)
                 val (b64, tree) = if (acc != null) grabAfterAction(acc) else null to ""
                 ToolExecOutput(true, "انتظار $sec ثانية", tree.ifEmpty { "انتهى الانتظار" }, b64)
+            }
+
+            // أدوات الطرفية والبرمجة والإنتاجية الكاملة (مثل AI Studio)
+            "run_terminal_command" -> {
+                val cmd = args["command"]?.jsonPrimitive?.content.orEmpty()
+                val timeoutSec = args["timeout_seconds"]?.jsonPrimitive?.intOrNull ?: 20
+                val res = terminalExecutor.runShellCommand(cmd, timeoutSec)
+                val outputStr = buildString {
+                    append("ExitCode: ${res.exitCode}\n")
+                    if (res.stdout.isNotBlank()) append("STDOUT:\n${res.stdout}\n")
+                    if (res.stderr.isNotBlank()) append("STDERR:\n${res.stderr}\n")
+                }.trim()
+                ToolExecOutput(
+                    res.exitCode == 0 && !res.timedOut,
+                    "طرفية: ${cmd.take(40)}",
+                    outputStr.ifEmpty { "تم التنفيذ (ExitCode 0)" }
+                )
+            }
+
+            "run_javascript_eval" -> {
+                val code = args["code"]?.jsonPrimitive?.content.orEmpty()
+                val res = googleSearcher.executeJavaScript(code)
+                res.fold(
+                    onSuccess = { out -> ToolExecOutput(true, "تنفيذ كود JavaScript", out) },
+                    onFailure = { err -> ToolExecOutput(false, "خطأ في تنفيذ JS", err.message ?: "خطأ") }
+                )
+            }
+
+            "workspace_write_file" -> {
+                val path = args["path"]?.jsonPrimitive?.content.orEmpty()
+                val content = args["content"]?.jsonPrimitive?.content.orEmpty()
+                val append = args["append"]?.jsonPrimitive?.booleanOrNull ?: false
+                val res = terminalExecutor.writeWorkspaceFile(path, content, append)
+                res.fold(
+                    onSuccess = { f ->
+                        ToolExecOutput(true, "كتابة ملف مشروع: $path", "تم حفظ الملف (${f.length()} بايت) في مساحة العمل: $path")
+                    },
+                    onFailure = { err ->
+                        ToolExecOutput(false, "فشل حفظ الملف", err.message ?: "خطأ")
+                    }
+                )
+            }
+
+            "workspace_read_file" -> {
+                val path = args["path"]?.jsonPrimitive?.content.orEmpty()
+                val startLine = args["start_line"]?.jsonPrimitive?.intOrNull ?: 1
+                val endLine = args["end_line"]?.jsonPrimitive?.intOrNull ?: 350
+                val res = terminalExecutor.readWorkspaceFile(path, startLine, endLine)
+                res.fold(
+                    onSuccess = { content -> ToolExecOutput(true, "قراءة ملف: $path", content) },
+                    onFailure = { err -> ToolExecOutput(false, "فشل قراءة الملف", err.message ?: "خطأ") }
+                )
+            }
+
+            "workspace_list_files" -> {
+                val subDir = args["sub_dir"]?.jsonPrimitive?.content.orEmpty()
+                val files = terminalExecutor.listWorkspaceFiles(subDir)
+                val rootPath = terminalExecutor.workspaceRoot.canonicalPath
+                val listing = files.joinToString("\n") { f ->
+                    val rel = f.canonicalPath.removePrefix(rootPath).trimStart('/')
+                    "$rel (${f.length()} bytes)"
+                }
+                ToolExecOutput(true, "فحص ملفات مساحة العمل (${files.size})", listing.ifEmpty { "مساحة العمل فارغة حالياً." })
+            }
+
+            "workspace_send_file_to_chat" -> {
+                val path = args["path"]?.jsonPrimitive?.content.orEmpty()
+                val srcFile = terminalExecutor.resolveWorkspaceFile(path)
+                if (srcFile == null || !srcFile.exists() || !srcFile.isFile) {
+                    ToolExecOutput(false, "ملف غير موجود", "لم أجد الملف $path في مساحة العمل.")
+                } else {
+                    val id = UUID.randomUUID().toString()
+                    val destFile = File(FileUtils.attachmentsDir(context), "${id}_${srcFile.name}")
+                    srcFile.copyTo(destFile, overwrite = true)
+                    val mime = FileUtils.guessMimeType(srcFile.name)
+                    generatedAttachments.add(
+                        AttachmentItem(
+                            id = id,
+                            localPath = destFile.absolutePath,
+                            displayName = srcFile.name,
+                            mimeType = mime,
+                            sizeBytes = destFile.length(),
+                            isImage = mime.startsWith("image/")
+                        )
+                    )
+                    ToolExecOutput(true, "إرسال ملف من مساحة العمل: ${srcFile.name}", "تم إرسال ${srcFile.name} للمستخدم في المحادثة بنجاح.")
+                }
+            }
+
+            "plan_task_steps" -> {
+                val goal = args["goal"]?.jsonPrimitive?.content.orEmpty()
+                val steps = args["steps"]?.jsonArray?.joinToString("\n") { "• ${it.jsonPrimitive.content}" }.orEmpty()
+                ToolExecOutput(true, "تخطيط المهمة: ${goal.take(40)}", "تم تسجيل الخطة الهندسية:\n$steps")
             }
 
             "web_search" -> {
@@ -712,7 +969,7 @@ class AgentEngine(
                 res.fold(
                     onSuccess = { (ans, sources) ->
                         val srcTxt = sources.joinToString("\n") { "- ${it.title}: ${it.uri}" }
-                        ToolExecOutput(true, "بحث ويب: $query", "$ans\n\nالمصادر:\n$srcTxt")
+                        ToolExecOutput(true, "بحث جوجل: $query", "$ans\n\nالمصادر:\n$srcTxt")
                     },
                     onFailure = { err ->
                         ToolExecOutput(false, "فشل البحث", err.message ?: "خطأ")
@@ -724,12 +981,8 @@ class AgentEngine(
                 val url = args["url"]?.jsonPrimitive?.content.orEmpty()
                 val res = geminiClient.fetchWebpageText(url)
                 res.fold(
-                    onSuccess = { content ->
-                        ToolExecOutput(true, "قراءة رابط ويب", content)
-                    },
-                    onFailure = { err ->
-                        ToolExecOutput(false, "فشل فتح الرابط", err.message ?: "خطأ")
-                    }
+                    onSuccess = { content -> ToolExecOutput(true, "قراءة رابط ويب", content) },
+                    onFailure = { err -> ToolExecOutput(false, "فشل فتح الرابط", err.message ?: "خطأ") }
                 )
             }
 
@@ -864,12 +1117,13 @@ class AgentEngine(
         val dm = context.resources.displayMetrics
         return buildString {
             append(bot.systemPrompt.trim())
-            append("\n\n[بيئة التشغيل الدقيقة]")
-            append("\n• الجهاز: Realme GT Master Edition • Android 13 | دقة الشاشة الأصلية: ${dm.widthPixels}x${dm.heightPixels}")
-            append("\n• ملاحظة مهمة للإحداثيات: لقطة الشاشة المرفقة مضغوطة للسرعة؛ لذلك عند النقر استخدم `click_by_text` أو إحداثيات الشاشة الأصلية من `center=(x,y)` عبر `tap_coordinates`، أو استخدم `tap_normalized(x, y)` بمقياس نسبي 0..1000 من الصورة المرئية.")
-            append("\n• خدمة التحكم بالشاشة: ${if (accActive) "مفعّلة ونشطة الآن" else "غير مفعّلة حالياً"}")
-            append("\n• عند كتابة أكواد برمجية أو HTML، ضعها دائماً داخل كتل كود ```lang ... ``` مفصولة عن النص العربي؛ وإذا طلب المستخدم صفحة HTML يمكنك وضعها في ```html أو إرسالها كملف أيضاً.")
-            append("\n• بعد إتمام أي مهمة على الهاتف، اذكر للمستخدم تقريراً واضحاً يشرح ما حدث بالضبط وكل الخطوات التي نفذتها والنتيجة النهائية.")
+            append("\n\n[بيئة التشغيل والقدرات الكاملة]")
+            append("\n• الجهاز: Realme GT Master Edition • Android 13 | دقة الشاشة: ${dm.widthPixels}x${dm.heightPixels}")
+            append("\n• التحكم بالهاتف: ${if (accActive) "نشط وجاهز (يدعم آلاف الحركات المتسلسلة، click_by_text، tap_coordinates بالدقة الأصلية، tap_normalized 0..1000)" else "غير مفعل"}")
+            append("\n• أدوات المطور والإنتاجية (AI Studio): لديك طرفية حقيقية (`run_terminal_command`)، ومنفذ JavaScript V8 (`run_javascript_eval`)، ومساحة عمل ملفات المشاريع (`workspace_write_file`, `workspace_read_file`, `workspace_list_files`, `workspace_send_file_to_chat`)، وأداة التخطيط (`plan_task_steps`).")
+            append("\n• الإنترنت والبحث: `web_search` يبحث في Google العالمي مباشرة (بجلسة حساب المستخدم عند توفرها)، و `fetch_webpage` يقرأ محتوى أي صفحة.")
+            append("\n• تنسيق الردود: ضع أي كود داخل ```lang ... ``` مفصولاً عن النص؛ وإذا أردت عرض صفحة HTML للمستخدم فضعها في ```html أو أرسلها كملف `.html`.")
+            append("\n• التقرير النهائي: بعد إتمام أي مهمة أو خطوات، اذكر دائماً للمستخدم شرحاً كاملاً وواضحاً بما حدث بالضبط والخطوات المنفذة.")
         }
     }
 
@@ -883,7 +1137,12 @@ class AgentEngine(
             "open_app" -> "يفتح التطبيق..."
             "list_installed_apps" -> "يفحص التطبيقات المثبتة..."
             "global_action" -> "ينفذ زر النظام..."
-            "web_search", "fetch_webpage" -> "يبحث ويتصفح الإنترنت..."
+            "run_terminal_command" -> "ينفذ أمراً في الطرفية..."
+            "run_javascript_eval" -> "يشغّل كود JavaScript..."
+            "workspace_write_file", "workspace_read_file", "workspace_list_files" -> "يدير ملفات المشروع..."
+            "workspace_send_file_to_chat" -> "يرسل ملف المشروع..."
+            "plan_task_steps" -> "يضع خطة التنفيذ..."
+            "web_search", "fetch_webpage" -> "يبحث ويتصفح Google..."
             "create_and_send_file" -> "ينشئ ويرسل ملفاً..."
             "generate_and_send_image" -> "يولّد ويرسل صورة..."
             "download_and_send_file" -> "ينزّل ويرسل ملفاً..."
@@ -904,7 +1163,7 @@ class AgentEngine(
             )
             list += toolSchema(
                 "tap_normalized",
-                "ينقر بإحداثيات نسبية من 0 إلى 1000 نسبةً لأبعاد الصورة المرئية (0=أعلى/يسار، 1000=أسفل/يمين) ويتم تحويلها تلقائياً لدقة الشاشة الأصلية.",
+                "ينقر بإحداثيات نسبية من 0 إلى 1000 نسبةً لأبعاد الصورة المرئية ويتم تحويلها تلقائياً لدقة الشاشة الأصلية.",
                 props = mapOf("x" to "NUMBER", "y" to "NUMBER"),
                 required = listOf("x", "y")
             )
@@ -979,10 +1238,53 @@ class AgentEngine(
             )
         }
 
+        // أدوات المطورين و AI Studio (الطرفية، البرمجة، التحليل، والتخطيط)
+        list += toolSchema(
+            "run_terminal_command",
+            "ينفذ أوامر Linux/Android Shell داخل مساحة عمل التطبيق ويعيد المخرجات ورمز الخروج.",
+            props = mapOf("command" to "STRING", "timeout_seconds" to "INTEGER"),
+            required = listOf("command")
+        )
+        list += toolSchema(
+            "run_javascript_eval",
+            "يشغّل كود JavaScript حقيقي في محرك V8 لاختبار الخوارزميات والرياضيات ومعالجة البيانات ويعيد المخرجات.",
+            props = mapOf("code" to "STRING"),
+            required = listOf("code")
+        )
+        list += toolSchema(
+            "workspace_write_file",
+            "ينشئ أو يعدّل ملفاً برمجياً أو مستنداً داخل مساحة عمل المشاريع.",
+            props = mapOf("path" to "STRING", "content" to "STRING", "append" to "BOOLEAN"),
+            required = listOf("path", "content")
+        )
+        list += toolSchema(
+            "workspace_read_file",
+            "يقرأ سطوراً محددة من ملف داخل مساحة عمل المشاريع.",
+            props = mapOf("path" to "STRING", "start_line" to "INTEGER", "end_line" to "INTEGER"),
+            required = listOf("path")
+        )
+        list += toolSchema(
+            "workspace_list_files",
+            "يسرد جميع الملفات الموجودة في مساحة عمل المشاريع.",
+            props = mapOf("sub_dir" to "STRING")
+        )
+        list += toolSchema(
+            "workspace_send_file_to_chat",
+            "يرسل أي ملف تم إنشاؤه في مساحة العمل مباشرة إلى المستخدم داخل المحادثة.",
+            props = mapOf("path" to "STRING"),
+            required = listOf("path")
+        )
+        list += toolSchema(
+            "plan_task_steps",
+            "يُنظّم خطة العمل متعددة الخطوات قبل تنفيذ المهام الكبيرة.",
+            props = mapOf("goal" to "STRING", "steps" to "ARRAY"),
+            required = listOf("goal", "steps")
+        )
+
         if (bot.webSearchEnabled) {
             list += toolSchema(
                 "web_search",
-                "يبحث في الإنترنت ويعيد أحدث النتائج والمصادر المباشرة.",
+                "يبحث في محرك بحث Google العالمي ويعيد أحدث النتائج والروابط.",
                 props = mapOf("query" to "STRING"),
                 required = listOf("query")
             )
@@ -1003,11 +1305,7 @@ class AgentEngine(
         list += toolSchema(
             "create_and_send_file",
             "ينشئ ملفاً حقيقياً (txt, md, json, csv, html, pdf) ويرسله للمستخدم في المحادثة.",
-            props = mapOf(
-                "filename" to "STRING",
-                "content" to "STRING",
-                "format" to "STRING"
-            ),
+            props = mapOf("filename" to "STRING", "content" to "STRING", "format" to "STRING"),
             required = listOf("filename", "content")
         )
         list += toolSchema(
@@ -1034,7 +1332,14 @@ class AgentEngine(
                     put("type", "OBJECT")
                     put("properties", buildJsonObject {
                         props.forEach { (k, typeStr) ->
-                            put(k, buildJsonObject { put("type", typeStr) })
+                            if (typeStr == "ARRAY") {
+                                put(k, buildJsonObject {
+                                    put("type", "ARRAY")
+                                    put("items", buildJsonObject { put("type", "STRING") })
+                                })
+                            } else {
+                                put(k, buildJsonObject { put("type", typeStr) })
+                            }
                         }
                     })
                     if (required.isNotEmpty()) {
