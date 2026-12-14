@@ -5,13 +5,13 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
 import com.yahea.bot.automation.AgentEngine
-import com.yahea.bot.automation.WorkspaceToolExecutor
+import com.yahea.bot.automation.TerminalWorkspaceExecutor
 import com.yahea.bot.data.BotDatabase
 import com.yahea.bot.data.BotEntity
 import com.yahea.bot.data.ThinkingLevelOption
 import com.yahea.bot.data.ThinkingSupportType
 import com.yahea.bot.network.GeminiApiClient
-import com.yahea.bot.network.GoogleWebEngine
+import com.yahea.bot.network.GoogleWebViewSearcher
 import com.yahea.bot.network.SmartKeyManager
 import com.yahea.bot.voice.VoiceManager
 import kotlinx.coroutines.CoroutineScope
@@ -112,22 +112,19 @@ class AppContainer(val app: Application) {
         .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
         .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
         .dns(FastCachedDns())
-        .pingInterval(20, TimeUnit.SECONDS) // يحافظ على اتصال البث الحي حتى على شبكات 3G البطيئة
+        .pingInterval(15, TimeUnit.SECONDS) // منع راوترات 3G من فصل الاتصال الصامت أثناء التفكير الطويل
         .connectTimeout(25, TimeUnit.SECONDS)
-        .readTimeout(240, TimeUnit.SECONDS)
-        .writeTimeout(180, TimeUnit.SECONDS)
+        .readTimeout(90, TimeUnit.SECONDS)
+        .writeTimeout(90, TimeUnit.SECONDS)
         .callTimeout(0, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()
 
     val database: BotDatabase by lazy { BotDatabase.getInstance(app) }
     val keyManager: SmartKeyManager by lazy { SmartKeyManager(database.apiKeyDao()) }
-    val googleWebEngine: GoogleWebEngine by lazy {
-        GoogleWebEngine(context = app, okHttp = okHttpClient, json = json)
-    }
-    val workspaceExecutor: WorkspaceToolExecutor by lazy {
-        WorkspaceToolExecutor(context = app, json = json)
-    }
+    val googleSearcher: GoogleWebViewSearcher by lazy { GoogleWebViewSearcher(app, json) }
+    val terminalExecutor: TerminalWorkspaceExecutor by lazy { TerminalWorkspaceExecutor(app) }
+
     val geminiClient: GeminiApiClient by lazy {
         GeminiApiClient(
             context = app,
@@ -135,8 +132,8 @@ class AppContainer(val app: Application) {
             json = json,
             keyManager = keyManager,
             modelDao = database.geminiModelDao(),
-            googleWebEngine = googleWebEngine,
-            prefs = prefs
+            prefs = prefs,
+            googleSearcher = googleSearcher
         )
     }
     val voiceManager: VoiceManager by lazy { VoiceManager(app) }
@@ -145,8 +142,9 @@ class AppContainer(val app: Application) {
             context = app,
             database = database,
             geminiClient = geminiClient,
-            workspaceExecutor = workspaceExecutor,
             voiceManager = voiceManager,
+            terminalExecutor = terminalExecutor,
+            googleSearcher = googleSearcher,
             json = json
         )
     }
@@ -160,11 +158,13 @@ class AppContainer(val app: Application) {
                     BotEntity(
                         id = "default-monolith-agent",
                         name = "Monolith AI • الوكيل الشامل",
-                        description = "مساعد ذكي متكامل يتحكم بالهاتف، يرى الشاشة لحظياً، يبرمج بالطرفية، ويبحث عبر جوجل",
+                        description = "مساعد ذكي متكامل مع أدوات AI Studio والطرفية وبحث جوجل العالمي والتحكم بالهاتف",
                         systemPrompt = """
                             أنت Monolith، مساعد ذكاء اصطناعي احترافي فائق الذكاء تعمل على هاتف Android 13 (Realme GT Master Edition).
-                            تمتلك كامل صلاحيات AI Studio الإنتاجية: التحكم بالهاتف والنقر مثل الإنسان، الرؤية اللحظية للشاشة، البحث العالمي عبر جوجل، تشغيل أوامر الطرفية وJavaScript ومساحة العمل البرمجية، والتفكير العميق والتحليل.
-                            تحدث باللغة العربية الفصيحة والواضحة، وضع الكود دائماً داخل كتل كود ```lang مفصولة عن النص، ولا تنهِ أي مهمة أو رد قبل إكماله للنهاية وتلخيص الخطوات التي نفذتها والنتيجة بدقة.
+                            تمتلك كامل قدرات التطوير والإنتاجية: التحكم بالهاتف لحظياً كالإنسان، البحث عبر محرك جوجل العالمي، الطرفية الحقيقية (Shell)، تنفيذ أكواد JavaScript، مساحة عمل ملفات المشاريع، توليد الصور، وإنشاء الملفات وصفحات الويب.
+                            تحدث باللغة العربية الفصحى أو الواضحة، وإذا طلب المستخدم مهمة على الهاتف أو في البرمجة فابدأ فوراً باستخدام الأدوات المناسبة ولا تكتفِ بالكلام.
+                            عند كتابة أي كود برمجي أو صفحة HTML ضعها دائماً داخل كتلة كود Markdown محددة اللغة (مثل ```html أو ```js).
+                            وعند إتمام أي مهمة اشرح للمستخدم بالضبط ما حدث وما الخطوات التي نفذتها والنتائج.
                         """.trimIndent(),
                         modelId = "gemini-3.8-flash",
                         thinkingSupportType = ThinkingSupportType.LEVEL.name,
@@ -174,7 +174,6 @@ class AppContainer(val app: Application) {
                         contextTokenLimit = 1_000_000,
                         webSearchEnabled = true,
                         phoneControlEnabled = true,
-                        codingToolsEnabled = true,
                         liveVisionEnabled = false,
                         voiceRepliesEnabled = true,
                         createdAt = now,
