@@ -89,14 +89,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _batteryOptimizationIgnored = MutableStateFlow(false)
     val batteryOptimizationIgnored: StateFlow<Boolean> = _batteryOptimizationIgnored.asStateFlow()
 
+    private val _googleAccountLoggedIn = MutableStateFlow(container.googleSearcher.hasGoogleSessionCookies())
+    val googleAccountLoggedIn: StateFlow<Boolean> = _googleAccountLoggedIn.asStateFlow()
+
     private val _customRelayUrl = MutableStateFlow(container.geminiClient.getCustomRelayUrl())
     val customRelayUrl: StateFlow<String> = _customRelayUrl.asStateFlow()
+
+    private val _workspaceFiles = MutableStateFlow<List<File>>(emptyList())
+    val workspaceFiles: StateFlow<List<File>> = _workspaceFiles.asStateFlow()
+
+    private val _terminalOutput = MutableStateFlow("جاهز لتنفيذ أوامر Shell داخل مساحة العمل...")
+    val terminalOutput: StateFlow<String> = _terminalOutput.asStateFlow()
+
+    private val _isRunningTerminal = MutableStateFlow(false)
+    val isRunningTerminal: StateFlow<Boolean> = _isRunningTerminal.asStateFlow()
 
     private val _toastMessage = MutableStateFlow<String?>(null)
     val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
 
     init {
         refreshPermissionsState()
+        refreshWorkspaceFiles()
         viewModelScope.launch {
             container.keyManager.clearExpiredAndTransientCooldownsOnBoot()
         }
@@ -115,6 +128,73 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _accessibilityEnabled.value = BotAccessibilityService.isRunning.value || isAccessibilitySettingsEnabled()
         val pm = ctx.getSystemService(PowerManager::class.java)
         _batteryOptimizationIgnored.value = pm.isIgnoringBatteryOptimizations(ctx.packageName)
+        _googleAccountLoggedIn.value = container.googleSearcher.hasGoogleSessionCookies()
+    }
+
+    fun refreshGoogleAccountSession() {
+        _googleAccountLoggedIn.value = container.googleSearcher.hasGoogleSessionCookies()
+    }
+
+    fun refreshWorkspaceFiles() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _workspaceFiles.value = container.terminalExecutor.listWorkspaceFiles()
+        }
+    }
+
+    fun runQuickTerminalCommand(command: String) {
+        if (command.isBlank() || _isRunningTerminal.value) return
+        viewModelScope.launch {
+            _isRunningTerminal.value = true
+            try {
+                val res = container.terminalExecutor.runShellCommand(command, 25)
+                _terminalOutput.value = buildString {
+                    append("$ $command\n")
+                    append("ExitCode: ${res.exitCode}\n")
+                    if (res.stdout.isNotBlank()) append("${res.stdout}\n")
+                    if (res.stderr.isNotBlank()) append("ERR: ${res.stderr}")
+                }.trim()
+                refreshWorkspaceFiles()
+            } finally {
+                _isRunningTerminal.value = false
+            }
+        }
+    }
+
+    fun deleteWorkspaceFile(file: File) {
+        viewModelScope.launch(Dispatchers.IO) {
+            file.delete()
+            refreshWorkspaceFiles()
+        }
+    }
+
+    fun exportCodeBlockAsFile(language: String, code: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val ext = when (language.lowercase()) {
+                "html", "htm" -> "html"
+                "js", "javascript" -> "js"
+                "py", "python" -> "py"
+                "kt", "kotlin" -> "kt"
+                "json" -> "json"
+                "css" -> "css"
+                "sh", "bash" -> "sh"
+                "xml" -> "xml"
+                else -> "txt"
+            }
+            val fileName = "monolith_code_${System.currentTimeMillis()}.$ext"
+            val tempFile = File(FileUtils.attachmentsDir(getApplication()), fileName)
+            tempFile.writeText(code)
+            val ok = FileUtils.saveToDeviceDownloadsOrGallery(
+                getApplication(),
+                tempFile.absolutePath,
+                fileName,
+                FileUtils.guessMimeType(fileName)
+            )
+            _toastMessage.value = if (ok) {
+                "تم حفظ الكود في التنزيلات: Download/MonolithBot/$fileName"
+            } else {
+                "تعذر الحفظ في مجلد التنزيلات."
+            }
+        }
     }
 
     private fun isAccessibilitySettingsEnabled(): Boolean {
@@ -307,7 +387,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val displayName = FileUtils.queryDisplayName(ctx, uri) ?: "جاري التحميل..."
         val mime = ctx.contentResolver.getType(uri) ?: "application/octet-stream"
 
-        // إظهار علامة التحميل فوراً أثناء النسخ والضغط
         val placeholder = PendingAttachment(
             id = tempId,
             localPath = "",
