@@ -64,6 +64,7 @@ data class BotEntity(
     val contextTokenLimit: Int = 1_000_000,
     val webSearchEnabled: Boolean = true,
     val phoneControlEnabled: Boolean = true,
+    val codingToolsEnabled: Boolean = true,
     val liveVisionEnabled: Boolean = false,
     val voiceRepliesEnabled: Boolean = true,
     val createdAt: Long = System.currentTimeMillis(),
@@ -189,7 +190,7 @@ interface ChatMessageDao {
         BotEntity::class,
         ChatMessageEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class BotDatabase : RoomDatabase() {
@@ -208,13 +209,19 @@ abstract class BotDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE bots ADD COLUMN codingToolsEnabled INTEGER NOT NULL DEFAULT 1")
+            }
+        }
+
         fun getInstance(context: Context): BotDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
                     context.applicationContext,
                     BotDatabase::class.java,
                     "monolith_bot.db"
-                ).addMigrations(MIGRATION_1_2)
+                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .fallbackToDestructiveMigration(true)
                     .build()
                     .also { INSTANCE = it }
