@@ -5,12 +5,13 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
 import com.yahea.bot.automation.AgentEngine
+import com.yahea.bot.automation.WorkspaceToolExecutor
 import com.yahea.bot.data.BotDatabase
 import com.yahea.bot.data.BotEntity
 import com.yahea.bot.data.ThinkingLevelOption
 import com.yahea.bot.data.ThinkingSupportType
 import com.yahea.bot.network.GeminiApiClient
-import com.yahea.bot.network.GoogleWebSearchEngine
+import com.yahea.bot.network.GoogleWebEngine
 import com.yahea.bot.network.SmartKeyManager
 import com.yahea.bot.voice.VoiceManager
 import kotlinx.coroutines.CoroutineScope
@@ -111,7 +112,8 @@ class AppContainer(val app: Application) {
         .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
         .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
         .dns(FastCachedDns())
-        .connectTimeout(30, TimeUnit.SECONDS)
+        .pingInterval(20, TimeUnit.SECONDS) // يحافظ على اتصال البث الحي حتى على شبكات 3G البطيئة
+        .connectTimeout(25, TimeUnit.SECONDS)
         .readTimeout(240, TimeUnit.SECONDS)
         .writeTimeout(180, TimeUnit.SECONDS)
         .callTimeout(0, TimeUnit.SECONDS)
@@ -120,8 +122,12 @@ class AppContainer(val app: Application) {
 
     val database: BotDatabase by lazy { BotDatabase.getInstance(app) }
     val keyManager: SmartKeyManager by lazy { SmartKeyManager(database.apiKeyDao()) }
-    val googleSearchEngine: GoogleWebSearchEngine by lazy { GoogleWebSearchEngine(app, okHttpClient) }
-
+    val googleWebEngine: GoogleWebEngine by lazy {
+        GoogleWebEngine(context = app, okHttp = okHttpClient, json = json)
+    }
+    val workspaceExecutor: WorkspaceToolExecutor by lazy {
+        WorkspaceToolExecutor(context = app, json = json)
+    }
     val geminiClient: GeminiApiClient by lazy {
         GeminiApiClient(
             context = app,
@@ -129,8 +135,8 @@ class AppContainer(val app: Application) {
             json = json,
             keyManager = keyManager,
             modelDao = database.geminiModelDao(),
-            prefs = prefs,
-            googleSearchEngine = googleSearchEngine
+            googleWebEngine = googleWebEngine,
+            prefs = prefs
         )
     }
     val voiceManager: VoiceManager by lazy { VoiceManager(app) }
@@ -139,7 +145,7 @@ class AppContainer(val app: Application) {
             context = app,
             database = database,
             geminiClient = geminiClient,
-            googleSearchEngine = googleSearchEngine,
+            workspaceExecutor = workspaceExecutor,
             voiceManager = voiceManager,
             json = json
         )
@@ -154,15 +160,11 @@ class AppContainer(val app: Application) {
                     BotEntity(
                         id = "default-monolith-agent",
                         name = "Monolith AI • الوكيل الشامل",
-                        description = "مساعد ذكي خارق بأدوات AI Studio الكاملة والبحث عبر Google والتحكم بالهاتف",
+                        description = "مساعد ذكي متكامل يتحكم بالهاتف، يرى الشاشة لحظياً، يبرمج بالطرفية، ويبحث عبر جوجل",
                         systemPrompt = """
-                            أنت Monolith، مساعد ذكاء اصطناعي متكامل ومنافس لأقوى وكلاء الذكاء الاصطناعي، تعمل على هاتف Android 13 (Realme GT Master Edition).
-                            تمتلك أدوات متقدمة:
-                            1) التحكم الكامل بالهاتف ورؤية الشاشة لحظياً والنقر والكتابة والسحب لآلاف الخطوات دون توقف.
-                            2) البحث العالمي على Google واستخلاص المواقع الحية وتنزيل الملفات.
-                            3) تنفيذ Python السحابي (مع الرسوم البيانية) + تنفيذ JavaScript محلياً + طرفية لينكس حقيقية + إدارة ملفات مساحة العمل.
-                            4) توليد الصور وإنشاء ملفات PDF/HTML/Code وإرسالها للمستخدم.
-                            التزم باللغة العربية الواضحة، وضع الأكواد داخل كتل ```lang``` مفصولة، وأتمم ردودك كاملة دون اختصار مخل، واشرح خطواتك بعد كل مهمة بدقة.
+                            أنت Monolith، مساعد ذكاء اصطناعي احترافي فائق الذكاء تعمل على هاتف Android 13 (Realme GT Master Edition).
+                            تمتلك كامل صلاحيات AI Studio الإنتاجية: التحكم بالهاتف والنقر مثل الإنسان، الرؤية اللحظية للشاشة، البحث العالمي عبر جوجل، تشغيل أوامر الطرفية وJavaScript ومساحة العمل البرمجية، والتفكير العميق والتحليل.
+                            تحدث باللغة العربية الفصيحة والواضحة، وضع الكود دائماً داخل كتل كود ```lang مفصولة عن النص، ولا تنهِ أي مهمة أو رد قبل إكماله للنهاية وتلخيص الخطوات التي نفذتها والنتيجة بدقة.
                         """.trimIndent(),
                         modelId = "gemini-3.8-flash",
                         thinkingSupportType = ThinkingSupportType.LEVEL.name,
@@ -172,6 +174,7 @@ class AppContainer(val app: Application) {
                         contextTokenLimit = 1_000_000,
                         webSearchEnabled = true,
                         phoneControlEnabled = true,
+                        codingToolsEnabled = true,
                         liveVisionEnabled = false,
                         voiceRepliesEnabled = true,
                         createdAt = now,
