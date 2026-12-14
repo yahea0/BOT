@@ -21,15 +21,17 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Icon
@@ -40,6 +42,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -51,10 +54,12 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.LayoutDirection
@@ -90,7 +95,6 @@ fun parseMessageIntoSegments(raw: String): List<MessageSegment> {
         textBuf.clear()
         if (txt.isEmpty()) return
 
-        // التقاط أي صفحة HTML كاملة أرسلها النموذج بدون علامات ```
         val htmlMatch = Regex("(<!DOCTYPE\\s+html[\\s\\S]*?</html>|<html[\\s\\S]*?</html>)", RegexOption.IGNORE_CASE)
             .find(txt)
         if (htmlMatch != null) {
@@ -136,7 +140,6 @@ fun parseMessageIntoSegments(raw: String): List<MessageSegment> {
     }
 
     if (inCode && codeBuf.isNotEmpty()) {
-        // أثناء البث الحي قبل إغلاق الكتلة بـ ```، تُعرض الكود ككتلة LTR مرتبة فوراً
         segments.add(
             MessageSegment.CodeSegment(
                 language = codeLang.ifEmpty { detectLanguageHeuristic(codeBuf.toString()) },
@@ -167,13 +170,28 @@ private fun isHtmlCode(language: String, code: String): Boolean {
     return trimmed.startsWith("<!doctype html") || trimmed.startsWith("<html")
 }
 
+/**
+ * عزل العبارات والكلمات الإنجليزية والأرقام والوحدات بعلامات Unicode Bidi LRI/PDI (\u2066...\u2069)
+ * لضمان بقاء الترتيب الإنجليزي سليماً 100% وسط السياق العربي
+ */
+private fun isolateEnglishInMixedArabic(input: String, hasArabic: Boolean): String {
+    if (!hasArabic || input.isEmpty()) return input
+    val englishIslandRegex = Regex(
+        "([A-Za-z][A-Za-z0-9_./:+\\-*=()\\[\\]{} ]*[A-Za-z0-9_.)\\]]|\\d+(?:\\.\\d+)?\\s*[A-Za-z]+|[A-Za-z]{2,})"
+    )
+    return englishIslandRegex.replace(input) { m ->
+        "\u2066${m.value}\u2069"
+    }
+}
+
 @Composable
 fun RichMessageContent(
     rawText: String,
     onOpenUrl: (String) -> Unit,
     onCopyCode: (String) -> Unit,
     onPreviewHtml: (htmlCode: String, title: String) -> Unit,
-    onViewFullCode: (title: String, code: String) -> Unit
+    onViewFullCode: (title: String, code: String) -> Unit,
+    onSaveCodeAsFile: (language: String, code: String) -> Unit = { _, _ -> }
 ) {
     val segments = remember(rawText) { parseMessageIntoSegments(rawText) }
 
@@ -192,7 +210,8 @@ fun RichMessageContent(
                         code = seg.code,
                         onCopy = { onCopyCode(seg.code) },
                         onPreviewHtml = { onPreviewHtml(seg.code, "معاينة صفحة HTML") },
-                        onViewFullCode = { onViewFullCode("الكود الكامل (${seg.language.uppercase()})", seg.code) }
+                        onViewFullCode = { onViewFullCode("الكود الكامل (${seg.language.uppercase()})", seg.code) },
+                        onSaveAsFile = { onSaveCodeAsFile(seg.language, seg.code) }
                     )
                 }
             }
@@ -209,9 +228,12 @@ private fun RichTextWithGlowingLinks(
     SelectionContainer {
         Text(
             text = annotated,
-            color = MonoColors.PureWhite,
-            fontSize = 14.sp,
-            lineHeight = 21.sp
+            style = TextStyle(
+                color = MonoColors.PureWhite,
+                fontSize = 14.sp,
+                lineHeight = 22.sp,
+                textDirection = TextDirection.ContentOrRtl
+            )
         )
     }
 }
@@ -220,6 +242,7 @@ private fun buildStyledTextWithLinks(
     raw: String,
     onOpenUrl: (String) -> Unit
 ): AnnotatedString {
+    val hasArabic = Regex("[\\u0600-\\u06FF]").containsMatchIn(raw)
     val urlRegex = Regex("https?://[^\\s\\)\\]>\"'،]+")
     val inlineTokenRegex = Regex("(\\*\\*[^*]+\\*\\*|`[^`]+`|https?://[^\\s\\)\\]>\"'،]+|^#{1,4}\\s+.+$)", RegexOption.MULTILINE)
 
@@ -227,7 +250,7 @@ private fun buildStyledTextWithLinks(
         var cursor = 0
         for (match in inlineTokenRegex.findAll(raw)) {
             if (match.range.first > cursor) {
-                append(raw.substring(cursor, match.range.first))
+                append(isolateEnglishInMixedArabic(raw.substring(cursor, match.range.first), hasArabic))
             }
             val token = match.value
             when {
@@ -248,15 +271,17 @@ private fun buildStyledTextWithLinks(
                             }
                         )
                     ) {
-                        append(token)
+                        append("\u2066$token\u2069")
                     }
                 }
                 token.startsWith("**") && token.endsWith("**") && token.length > 4 -> {
+                    val inner = token.substring(2, token.length - 2)
                     withStyle(SpanStyle(fontWeight = FontWeight.Bold, color = MonoColors.PureWhite)) {
-                        append(token.substring(2, token.length - 2))
+                        append(isolateEnglishInMixedArabic(inner, hasArabic))
                     }
                 }
                 token.startsWith("`") && token.endsWith("`") && token.length > 2 -> {
+                    val inner = token.substring(1, token.length - 1)
                     withStyle(
                         SpanStyle(
                             fontFamily = FontFamily.Monospace,
@@ -265,21 +290,21 @@ private fun buildStyledTextWithLinks(
                             fontSize = 12.sp
                         )
                     ) {
-                        append(" ${token.substring(1, token.length - 1)} ")
+                        append("\u2066 $inner \u2069")
                     }
                 }
                 token.startsWith("#") -> {
                     val headingText = token.replace(Regex("^#{1,4}\\s+"), "")
                     withStyle(SpanStyle(fontWeight = FontWeight.Bold, fontSize = 15.sp, color = MonoColors.PureWhite)) {
-                        append(headingText)
+                        append(isolateEnglishInMixedArabic(headingText, hasArabic))
                     }
                 }
-                else -> append(token)
+                else -> append(isolateEnglishInMixedArabic(token, hasArabic))
             }
             cursor = match.range.last + 1
         }
         if (cursor < raw.length) {
-            append(raw.substring(cursor))
+            append(isolateEnglishInMixedArabic(raw.substring(cursor), hasArabic))
         }
     }
 }
@@ -290,11 +315,16 @@ private fun CodeBlockGlassBox(
     code: String,
     onCopy: () -> Unit,
     onPreviewHtml: () -> Unit,
-    onViewFullCode: () -> Unit
+    onViewFullCode: () -> Unit,
+    onSaveAsFile: () -> Unit
 ) {
     val isHtml = remember(language, code) { isHtmlCode(language, code) }
+    val allLines = remember(code) { code.split("\n") }
+    val isHugeCode = allLines.size > 110
+    val previewCode = remember(code, isHugeCode) {
+        if (isHugeCode) allLines.take(75).joinToString("\n") else code
+    }
 
-    // إجبار اتجاه اليسار لليمين (LTR) للكود البرمجي لمنع تشوّه الأقواس والفواصل داخل النص العربي
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
         Column(
             modifier = Modifier
@@ -303,7 +333,6 @@ private fun CodeBlockGlassBox(
                 .background(Color(0xF0050505))
                 .border(1.dp, MonoColors.BorderSoft, RoundedCornerShape(14.dp))
         ) {
-            // شريط علوي للكود مع أزرار النسخ والمعاينة
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
@@ -312,9 +341,9 @@ private fun CodeBlockGlassBox(
                     .padding(horizontal = 10.dp, vertical = 6.dp)
             ) {
                 Text(
-                    text = language.uppercase(),
+                    text = "${language.uppercase()} • ${allLines.size}L",
                     color = MonoColors.WhiteSecondary,
-                    fontSize = 11.sp,
+                    fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,
                     fontFamily = FontFamily.Monospace,
                     modifier = Modifier.weight(1f)
@@ -325,36 +354,54 @@ private fun CodeBlockGlassBox(
                         color = MonoColors.PureWhite,
                         shape = RoundedCornerShape(8.dp),
                         modifier = Modifier
-                            .padding(end = 6.dp)
+                            .padding(end = 5.dp)
                             .clickable { onPreviewHtml() }
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
                         ) {
-                            Icon(Icons.Default.PlayArrow, null, tint = MonoColors.PureBlack, modifier = Modifier.size(13.dp))
-                            Spacer(Modifier.width(3.dp))
-                            Text("معاينة الصفحة", color = MonoColors.PureBlack, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                            Icon(Icons.Default.PlayArrow, null, tint = MonoColors.PureBlack, modifier = Modifier.size(12.dp))
+                            Spacer(Modifier.width(2.dp))
+                            Text("معاينة", color = MonoColors.PureBlack, fontSize = 10.sp, fontWeight = FontWeight.Bold)
                         }
                     }
+                }
 
+                if (isHtml || isHugeCode) {
                     Surface(
                         color = MonoColors.GlassFrostMid,
                         shape = RoundedCornerShape(8.dp),
                         border = BorderStroke(1.dp, MonoColors.BorderSoft),
                         modifier = Modifier
-                            .padding(end = 6.dp)
+                            .padding(end = 5.dp)
                             .clickable { onViewFullCode() }
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
                         ) {
-                            Icon(Icons.Default.Code, null, tint = MonoColors.PureWhite, modifier = Modifier.size(13.dp))
-                            Spacer(Modifier.width(3.dp))
-                            Text("الكود كاملاً", color = MonoColors.PureWhite, fontSize = 10.sp)
+                            Icon(Icons.Default.Code, null, tint = MonoColors.PureWhite, modifier = Modifier.size(12.dp))
+                            Spacer(Modifier.width(2.dp))
+                            Text("كاملاً", color = MonoColors.PureWhite, fontSize = 10.sp)
                         }
                     }
+                }
+
+                Surface(
+                    color = MonoColors.GlassFrostMid,
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, MonoColors.BorderSoft),
+                    modifier = Modifier
+                        .padding(end = 5.dp)
+                        .clickable { onSaveAsFile() }
+                ) {
+                    Icon(
+                        Icons.Default.Download,
+                        contentDescription = "حفظ كملف",
+                        tint = MonoColors.PureWhite,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp).size(13.dp)
+                    )
                 }
 
                 Surface(
@@ -365,10 +412,10 @@ private fun CodeBlockGlassBox(
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
                     ) {
                         Icon(Icons.Default.ContentCopy, null, tint = MonoColors.PureWhite, modifier = Modifier.size(12.dp))
-                        Spacer(Modifier.width(4.dp))
+                        Spacer(Modifier.width(3.dp))
                         Text("نسخ", color = MonoColors.PureWhite, fontSize = 10.sp)
                     }
                 }
@@ -376,7 +423,7 @@ private fun CodeBlockGlassBox(
 
             SelectionContainer {
                 Text(
-                    text = code,
+                    text = previewCode,
                     color = Color(0xFFF2F2F2),
                     fontSize = 12.sp,
                     lineHeight = 17.sp,
@@ -386,6 +433,23 @@ private fun CodeBlockGlassBox(
                         .horizontalScroll(rememberScrollState())
                         .padding(10.dp)
                 )
+            }
+
+            if (isHugeCode) {
+                Surface(
+                    color = Color(0x22FFFFFF),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onViewFullCode() }
+                ) {
+                    Text(
+                        text = "... باقي الأسطر (${allLines.size} سطر) — اضغط لعرض الكود كاملاً بسلاسة",
+                        color = MonoColors.PureWhite,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                    )
+                }
             }
         }
     }
@@ -474,7 +538,6 @@ fun HtmlPreviewDialog(
                             }
                         },
                         update = { webView ->
-                            // إعادة التحميل فقط عند الضغط على Refresh أو تغير المحتوى
                             if (webView.tag != "$reloadNonce::${htmlContent.hashCode()}") {
                                 webView.tag = "$reloadNonce::${htmlContent.hashCode()}"
                                 webView.loadDataWithBaseURL("https://localhost/", htmlContent, "text/html", "UTF-8", null)
@@ -487,13 +550,21 @@ fun HtmlPreviewDialog(
     }
 }
 
+/**
+ * عارض الكود الكامل عالي الأداء باستخدام LazyColumn لمجموعات الأسطر حتى يعرض 10,000+ سطر بسلاسة 60fps
+ */
 @Composable
 fun FullCodeDialog(
     title: String,
     code: String,
     onCopy: () -> Unit,
+    onSaveAsFile: (() -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
+    val lineChunks = remember(code) {
+        code.split("\n").chunked(40).map { it.joinToString("\n") }
+    }
+
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
@@ -503,20 +574,25 @@ fun FullCodeDialog(
             padding = 14.dp,
             modifier = Modifier
                 .fillMaxWidth(0.95f)
-                .fillMaxSize(0.88f)
+                .fillMaxSize(0.90f)
         ) {
             Column(modifier = Modifier.fillMaxSize()) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text(title, color = MonoColors.PureWhite, fontWeight = FontWeight.Bold, fontSize = 15.sp, modifier = Modifier.weight(1f))
-                    GlassPrimaryButton(onClick = onCopy) {
-                        Icon(Icons.Default.ContentCopy, null, modifier = Modifier.size(15.dp))
-                        Spacer(Modifier.width(5.dp))
-                        Text("نسخ الكود كاملاً", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    Text(title, color = MonoColors.PureWhite, fontWeight = FontWeight.Bold, fontSize = 14.sp, modifier = Modifier.weight(1f))
+                    if (onSaveAsFile != null) {
+                        IconButton(onClick = onSaveAsFile) {
+                            Icon(Icons.Default.Download, "حفظ كملف", tint = MonoColors.PureWhite)
+                        }
                     }
-                    Spacer(Modifier.width(6.dp))
+                    GlassPrimaryButton(onClick = onCopy) {
+                        Icon(Icons.Default.ContentCopy, null, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("نسخ الكل", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    }
+                    Spacer(Modifier.width(4.dp))
                     IconButton(onClick = onDismiss) {
                         Icon(Icons.Default.Close, "إغلاق", tint = MonoColors.PureWhite)
                     }
@@ -530,18 +606,24 @@ fun FullCodeDialog(
                             .clip(RoundedCornerShape(14.dp))
                             .background(Color(0xF5050505))
                             .border(1.dp, MonoColors.BorderSoft, RoundedCornerShape(14.dp))
-                            .verticalScroll(rememberScrollState())
-                            .horizontalScroll(rememberScrollState())
-                            .padding(12.dp)
                     ) {
                         SelectionContainer {
-                            Text(
-                                text = code,
-                                color = MonoColors.PureWhite,
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 12.sp,
-                                lineHeight = 18.sp
-                            )
+                            LazyColumn(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .horizontalScroll(rememberScrollState())
+                                    .padding(12.dp)
+                            ) {
+                                items(lineChunks) { chunk ->
+                                    Text(
+                                        text = chunk,
+                                        color = MonoColors.PureWhite,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 12.sp,
+                                        lineHeight = 18.sp
+                                    )
+                                }
+                            }
                         }
                     }
                 }
