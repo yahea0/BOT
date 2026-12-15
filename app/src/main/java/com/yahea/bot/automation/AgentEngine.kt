@@ -11,6 +11,7 @@ import com.yahea.bot.data.GroundingSource
 import com.yahea.bot.data.PendingAttachment
 import com.yahea.bot.data.ToolExecutionLog
 import com.yahea.bot.network.GeminiApiClient
+import com.yahea.bot.network.GeminiApiException
 import com.yahea.bot.network.GeminiGenerationResult
 import com.yahea.bot.network.GoogleWebViewSearcher
 import com.yahea.bot.utils.FileUtils
@@ -336,10 +337,11 @@ class AgentEngine(
             val accumulatedSources = mutableListOf<GroundingSource>()
             val generatedAttachments = mutableListOf<AttachmentItem>()
 
+            var activeModelId = bot.modelId
+            var fallbackNoticeAdded = false
             var finalAnswerText = ""
             var lastRawParts = "[]"
 
-            // قدرة تنفيذ تصل إلى 2500 خطوة متسلسلة مع ضغط السياق التلقائي وإعادة المحاولة على الشبكة البطيئة
             val maxAgentSteps = if (bot.phoneControlEnabled) 2500 else 60
             var emptyAfterToolsNudges = 0
 
@@ -350,14 +352,30 @@ class AgentEngine(
 
                 val compactedContents = compactAndPruneWorkingContext(contentsMutable, accumulatedToolLogs)
                 val priorThoughts = accumulatedThoughts.toString()
+                val activeBotForStep = if (activeModelId == bot.modelId) bot else bot.copy(modelId = activeModelId)
 
-                val turn = executeStepWith3GRetry(
-                    bot = bot,
+                val (turn, usedModelId) = executeStepWithSmartRecovery(
+                    bot = activeBotForStep,
                     contents = compactedContents,
                     functionDeclarations = functionDeclarations,
                     priorThoughts = priorThoughts,
                     alreadyWrittenAnswer = ""
                 )
+
+                if (!usedModelId.equals(activeModelId, ignoreCase = true)) {
+                    activeModelId = usedModelId
+                    if (!fallbackNoticeAdded) {
+                        fallbackNoticeAdded = true
+                        accumulatedToolLogs.add(
+                            ToolExecutionLog(
+                                toolName = "auto_fallback",
+                                summary = "تحويل تلقائي إلى ($usedModelId) بسبب الضغط المؤقت على (${bot.modelId})",
+                                success = true
+                            )
+                        )
+                        _state.value = _state.value.copy(liveToolLogs = accumulatedToolLogs.toList())
+                    }
+                }
 
                 _state.value = _state.value.copy(lastUsedKeyLabel = turn.usedKeyLabel)
 
@@ -372,7 +390,6 @@ class AgentEngine(
                 lastRawParts = turn.rawModelPartsJson
 
                 if (turn.functionCalls.isEmpty()) {
-                    // إذا انتهت الأدوات ورجع النموذج بدون أي نص (مثل خطأ سياق فارغ)، نطلب منه تلخيص الإجابة فوراً
                     if (turn.text.isBlank() && accumulatedToolLogs.isNotEmpty() && emptyAfterToolsNudges < 2) {
                         emptyAfterToolsNudges++
                         contentsMutable.add(buildJsonObject {
@@ -386,12 +403,11 @@ class AgentEngine(
                         continue
                     }
 
-                    // الإكمال التلقائي الصامت إذا انقطع الرد على الـ 3G أو بلغ حد المخرجات أثناء كتابة آلاف الأسطر!
+                    val activeBotForCont = if (activeModelId == bot.modelId) bot else bot.copy(modelId = activeModelId)
                     finalAnswerText = completeLongOrInterruptedAnswer(
-                        bot = bot,
+                        bot = activeBotForCont,
                         baseContents = compactedContents,
                         firstTurn = turn,
-                        functionDeclarations = functionDeclarations,
                         accumulatedThoughts = accumulatedThoughts,
                         accumulatedSources = accumulatedSources
                     )
@@ -539,21 +555,65 @@ class AgentEngine(
         }
     }
 
-    private suspend fun executeStepWith3GRetry(
+    private suspend fun executeStepWithSmartRecovery(
         bot: BotEntity,
         contents: JsonArray,
         functionDeclarations: JsonArray?,
         priorThoughts: String,
         alreadyWrittenAnswer: String
-    ): GeminiGenerationResult {
+    ): Pair<GeminiGenerationResult, String> {
+        val primaryRes = executeSingleModelWithNetworkRetry(
+            bot = bot,
+            contents = contents,
+            functionDeclarations = functionDeclarations,
+            priorThoughts = priorThoughts,
+            alreadyWrittenAnswer = alreadyWrittenAnswer
+        )
+
+        if (primaryRes.isSuccess) {
+            return primaryRes.getOrThrow() to bot.modelId
+        }
+
+        val primaryErr = primaryRes.exceptionOrNull()
+        if (isFallbackEligibleError(primaryErr)) {
+            val fallbackModels = buildFallbackModelChain(bot.modelId)
+            for (altModel in fallbackModels) {
+                updateLiveStatus("ضغط مرتفع على ${bot.modelId.removePrefix("models/")} — تحويل تلقائي إلى $altModel...")
+                val altBot = bot.copy(modelId = altModel)
+                val altRes = executeSingleModelWithNetworkRetry(
+                    bot = altBot,
+                    contents = contents,
+                    functionDeclarations = functionDeclarations,
+                    priorThoughts = priorThoughts,
+                    alreadyWrittenAnswer = alreadyWrittenAnswer,
+                    maxTransientNetRetries = 1
+                )
+                if (altRes.isSuccess) {
+                    return altRes.getOrThrow() to altModel
+                }
+            }
+        }
+
+        throw (primaryErr ?: IllegalStateException("فشل الاتصال بالخادم"))
+    }
+
+    private suspend fun executeSingleModelWithNetworkRetry(
+        bot: BotEntity,
+        contents: JsonArray,
+        functionDeclarations: JsonArray?,
+        priorThoughts: String,
+        alreadyWrittenAnswer: String,
+        maxTransientNetRetries: Int = 2
+    ): Result<GeminiGenerationResult> {
         var lastErr: Throwable? = null
-        for (netTry in 0..2) {
+        for (netTry in 0..maxTransientNetRetries) {
             val res = geminiClient.generateTurnStreaming(
                 bot = bot,
                 contents = contents,
                 functionDeclarations = functionDeclarations,
                 enableNativeSearch = bot.webSearchEnabled,
-                systemInstructionText = buildDynamicSystemInstruction(bot)
+                systemInstructionText = buildDynamicSystemInstruction(bot),
+                onStatusUpdate = { statusMsg -> updateLiveStatus(statusMsg) }
             ) { liveStepThoughts, liveStepAnswer ->
                 val combinedThoughts = if (priorThoughts.isNotEmpty() && liveStepThoughts.isNotEmpty()) {
                     "$priorThoughts\n\n$liveStepThoughts"
@@ -570,7 +630,8 @@ class AgentEngine(
                     liveAnswerText = combinedAns
                 )
             }
-            if (res.isSuccess) return res.getOrThrow()
+
+            if (res.isSuccess) return res
             lastErr = res.exceptionOrNull()
             val msg = lastErr?.message.orEmpty().lowercase()
             val isTransientNetwork = msg.contains("timeout") ||
@@ -579,22 +640,85 @@ class AgentEngine(
                 msg.contains("انقطع") ||
                 msg.contains("broken pipe") ||
                 msg.contains("unable to resolve")
-            if (!isTransientNetwork || netTry == 2) break
+            if (!isTransientNetwork || netTry == maxTransientNetRetries) break
             updateLiveStatus("إعادة تثبيت الاتصال بالشبكة...")
-            delay(1800L * (netTry + 1))
+            delay(1600L * (netTry + 1))
         }
-        throw (lastErr ?: IllegalStateException("فشل الاتصال بالشبكة"))
+        return Result.failure(lastErr ?: IllegalStateException("فشل الاتصال بالشبكة"))
     }
 
-    /**
-     * إذا انقطع الرد على الشبكة البطيئة (INCOMPLETE_STREAM) أو وصل للحد الأقصى للتوكن (MAX_TOKENS) أثناء كتابة آلاف الأسطر،
-     * يطلب من النموذج تلقائياً المتابعة من آخر كلمة توقف عندها ويدمج الأجزاء بسلاسة!
-     */
+    private fun isFallbackEligibleError(err: Throwable?): Boolean {
+        if (err == null) return false
+        val code = (err as? GeminiApiException)?.httpCode ?: 0
+        if (code == 503 || code == 500 || code == 502 || code == 504 || code == 429) return true
+        val lower = err.message.orEmpty().lowercase()
+        return lower.contains("high demand") ||
+            lower.contains("unavailable") ||
+            lower.contains("overloaded") ||
+            lower.contains("limit: 0") ||
+            lower.contains("طلبًا مرتفعًا") ||
+            lower.contains("ضغطاً مؤقتاً") ||
+            lower.contains("429") ||
+            lower.contains("503")
+    }
+
+    private suspend fun buildFallbackModelChain(primaryModelId: String): List<String> {
+        val primaryClean = primaryModelId.removePrefix("models/").trim()
+        val catalog = runCatching { database.geminiModelDao().getAllOnce() }.getOrDefault(emptyList())
+        val catalogIds = catalog.map { it.modelId.removePrefix("models/") }
+
+        val preferredFreeModels = listOf(
+            "gemini-3.8-flash",
+            "gemini-4-hydrogen",
+            "gemini-3.6-flash",
+            "gemini-3-flash-preview",
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-lite"
+        )
+
+        val result = mutableListOf<String>()
+
+        if (catalogIds.isNotEmpty()) {
+            for (pref in preferredFreeModels) {
+                if (!pref.equals(primaryClean, ignoreCase = true)) {
+                    val match = catalogIds.firstOrNull { it.equals(pref, ignoreCase = true) }
+                    if (match != null) result.add(match)
+                }
+            }
+            for (id in catalogIds) {
+                val low = id.lowercase()
+                if (!id.equals(primaryClean, ignoreCase = true) &&
+                    result.none { it.equals(id, ignoreCase = true) } &&
+                    (low.contains("flash") || low.contains("hydrogen")) &&
+                    !low.contains("image") &&
+                    !low.contains("-tts") &&
+                    !low.contains("live") &&
+                    !low.contains("transcribe") &&
+                    !low.contains("embedding") &&
+                    !low.contains("robotics") &&
+                    !low.contains("gemini-2.0") &&
+                    !low.contains("gemini-2.5")
+                ) {
+                    result.add(id)
+                }
+            }
+        }
+
+        if (result.isEmpty()) {
+            for (pref in preferredFreeModels) {
+                if (!pref.equals(primaryClean, ignoreCase = true)) {
+                    result.add(pref)
+                }
+            }
+        }
+
+        return result.distinct().take(3)
+    }
+
     private suspend fun completeLongOrInterruptedAnswer(
         bot: BotEntity,
         baseContents: JsonArray,
         firstTurn: GeminiGenerationResult,
-        functionDeclarations: JsonArray?,
         accumulatedThoughts: StringBuilder,
         accumulatedSources: MutableList<GroundingSource>
     ): String {
@@ -628,15 +752,14 @@ class AgentEngine(
                 })
             })
 
-            val nextTurn = runCatching {
-                executeStepWith3GRetry(
-                    bot = bot,
-                    contents = JsonArray(workingContents),
-                    functionDeclarations = null,
-                    priorThoughts = accumulatedThoughts.toString(),
-                    alreadyWrittenAnswer = stitched.toString()
-                )
-            }.getOrNull() ?: break
+            val nextTurn = executeSingleModelWithNetworkRetry(
+                bot = bot,
+                contents = JsonArray(workingContents),
+                functionDeclarations = null,
+                priorThoughts = accumulatedThoughts.toString(),
+                alreadyWrittenAnswer = stitched.toString(),
+                maxTransientNetRetries = 1
+            ).getOrNull() ?: break
 
             if (!nextTurn.thoughtsText.isNullOrBlank()) {
                 if (accumulatedThoughts.isNotEmpty()) accumulatedThoughts.append("\n\n")
@@ -647,12 +770,7 @@ class AgentEngine(
             }
 
             if (nextTurn.text.isBlank()) break
-            if (!stitched.endsWith("\n") && !nextTurn.text.startsWith("\n") && !nextTurn.text.startsWith(" ")) {
-                // في حال انقطع وسط كلمة أو سطر
-                stitched.append(nextTurn.text)
-            } else {
-                stitched.append(nextTurn.text)
-            }
+            stitched.append(nextTurn.text)
             _state.value = _state.value.copy(liveAnswerText = stitched.toString())
             currentTurn = nextTurn
         }
@@ -660,10 +778,6 @@ class AgentEngine(
         return stitched.toString().trim()
     }
 
-    /**
-     * يحافظ على ثبات حجم الطلب عند تنفيذ مئات أو آلاف الحركات المتتالية:
-     * يضغط الأدوار الوسيطة القديمة جداً في ملخص موجز ويُبقي على آخر 14 دوراً + آخر لقطتي شاشة فقط
-     */
     private fun compactAndPruneWorkingContext(
         contents: List<JsonElement>,
         toolLogs: List<ToolExecutionLog>
@@ -870,7 +984,6 @@ class AgentEngine(
                 ToolExecOutput(true, "انتظار $sec ثانية", tree.ifEmpty { "انتهى الانتظار" }, b64)
             }
 
-            // أدوات الطرفية والبرمجة والإنتاجية الكاملة (مثل AI Studio)
             "run_terminal_command" -> {
                 val cmd = args["command"]?.jsonPrimitive?.content.orEmpty()
                 val timeoutSec = args["timeout_seconds"]?.jsonPrimitive?.intOrNull ?: 20
@@ -1120,10 +1233,13 @@ class AgentEngine(
             append("\n\n[بيئة التشغيل والقدرات الكاملة]")
             append("\n• الجهاز: Realme GT Master Edition • Android 13 | دقة الشاشة: ${dm.widthPixels}x${dm.heightPixels}")
             append("\n• التحكم بالهاتف: ${if (accActive) "نشط وجاهز (يدعم آلاف الحركات المتسلسلة، click_by_text، tap_coordinates بالدقة الأصلية، tap_normalized 0..1000)" else "غير مفعل"}")
-            append("\n• أدوات المطور والإنتاجية (AI Studio): لديك طرفية حقيقية (`run_terminal_command`)، ومنفذ JavaScript V8 (`run_javascript_eval`)، ومساحة عمل ملفات المشاريع (`workspace_write_file`, `workspace_read_file`, `workspace_list_files`, `workspace_send_file_to_chat`)، وأداة التخطيط (`plan_task_steps`).")
-            append("\n• الإنترنت والبحث: `web_search` يبحث في Google العالمي مباشرة (بجلسة حساب المستخدم عند توفرها)، و `fetch_webpage` يقرأ محتوى أي صفحة.")
-            append("\n• تنسيق الردود: ضع أي كود داخل ```lang ... ``` مفصولاً عن النص؛ وإذا أردت عرض صفحة HTML للمستخدم فضعها في ```html أو أرسلها كملف `.html`.")
-            append("\n• التقرير النهائي: بعد إتمام أي مهمة أو خطوات، اذكر دائماً للمستخدم شرحاً كاملاً وواضحاً بما حدث بالضبط والخطوات المنفذة.")
+            if (bot.codingToolsEnabled) {
+                append("\n• أدوات المطورين: الطرفية (`run_terminal_command`)، منفذ JavaScript (`run_javascript_eval`)، ومساحة عمل المشاريع (`workspace_*`)، والتخطيط (`plan_task_steps`).")
+            }
+            if (bot.webSearchEnabled) {
+                append("\n• البحث عبر الإنترنت وحساب Google: استخدم `web_search` للبحث في Google العالمي مباشرة واستخدم `fetch_webpage` لقراءة الروابط.")
+            }
+            append("\n• تنسيق الأكواد والنتائج: ضع أي كود داخل ```lang ... ``` مفصولاً عن النص، وعند إتمام أي مهمة اشرح بوضوح الخطوات المنفذة والنتائج.")
         }
     }
 
@@ -1238,53 +1354,54 @@ class AgentEngine(
             )
         }
 
-        // أدوات المطورين و AI Studio (الطرفية، البرمجة، التحليل، والتخطيط)
-        list += toolSchema(
-            "run_terminal_command",
-            "ينفذ أوامر Linux/Android Shell داخل مساحة عمل التطبيق ويعيد المخرجات ورمز الخروج.",
-            props = mapOf("command" to "STRING", "timeout_seconds" to "INTEGER"),
-            required = listOf("command")
-        )
-        list += toolSchema(
-            "run_javascript_eval",
-            "يشغّل كود JavaScript حقيقي في محرك V8 لاختبار الخوارزميات والرياضيات ومعالجة البيانات ويعيد المخرجات.",
-            props = mapOf("code" to "STRING"),
-            required = listOf("code")
-        )
-        list += toolSchema(
-            "workspace_write_file",
-            "ينشئ أو يعدّل ملفاً برمجياً أو مستنداً داخل مساحة عمل المشاريع.",
-            props = mapOf("path" to "STRING", "content" to "STRING", "append" to "BOOLEAN"),
-            required = listOf("path", "content")
-        )
-        list += toolSchema(
-            "workspace_read_file",
-            "يقرأ سطوراً محددة من ملف داخل مساحة عمل المشاريع.",
-            props = mapOf("path" to "STRING", "start_line" to "INTEGER", "end_line" to "INTEGER"),
-            required = listOf("path")
-        )
-        list += toolSchema(
-            "workspace_list_files",
-            "يسرد جميع الملفات الموجودة في مساحة عمل المشاريع.",
-            props = mapOf("sub_dir" to "STRING")
-        )
-        list += toolSchema(
-            "workspace_send_file_to_chat",
-            "يرسل أي ملف تم إنشاؤه في مساحة العمل مباشرة إلى المستخدم داخل المحادثة.",
-            props = mapOf("path" to "STRING"),
-            required = listOf("path")
-        )
-        list += toolSchema(
-            "plan_task_steps",
-            "يُنظّم خطة العمل متعددة الخطوات قبل تنفيذ المهام الكبيرة.",
-            props = mapOf("goal" to "STRING", "steps" to "ARRAY"),
-            required = listOf("goal", "steps")
-        )
+        if (bot.codingToolsEnabled) {
+            list += toolSchema(
+                "run_terminal_command",
+                "ينفذ أوامر Linux/Android Shell داخل مساحة عمل التطبيق ويعيد المخرجات ورمز الخروج.",
+                props = mapOf("command" to "STRING", "timeout_seconds" to "INTEGER"),
+                required = listOf("command")
+            )
+            list += toolSchema(
+                "run_javascript_eval",
+                "يشغّل كود JavaScript حقيقي في محرك V8 لاختبار الخوارزميات والرياضيات ومعالجة البيانات ويعيد المخرجات.",
+                props = mapOf("code" to "STRING"),
+                required = listOf("code")
+            )
+            list += toolSchema(
+                "workspace_write_file",
+                "ينشئ أو يعدّل ملفاً برمجياً أو مستنداً داخل مساحة عمل المشاريع.",
+                props = mapOf("path" to "STRING", "content" to "STRING", "append" to "BOOLEAN"),
+                required = listOf("path", "content")
+            )
+            list += toolSchema(
+                "workspace_read_file",
+                "يقرأ سطوراً محددة من ملف داخل مساحة عمل المشاريع.",
+                props = mapOf("path" to "STRING", "start_line" to "INTEGER", "end_line" to "INTEGER"),
+                required = listOf("path")
+            )
+            list += toolSchema(
+                "workspace_list_files",
+                "يسرد جميع الملفات الموجودة في مساحة عمل المشاريع.",
+                props = mapOf("sub_dir" to "STRING")
+            )
+            list += toolSchema(
+                "workspace_send_file_to_chat",
+                "يرسل أي ملف تم إنشاؤه في مساحة العمل مباشرة إلى المستخدم داخل المحادثة.",
+                props = mapOf("path" to "STRING"),
+                required = listOf("path")
+            )
+            list += toolSchema(
+                "plan_task_steps",
+                "يُنظّم خطة العمل متعددة الخطوات قبل تنفيذ المهام الكبيرة.",
+                props = mapOf("goal" to "STRING", "steps" to "ARRAY"),
+                required = listOf("goal", "steps")
+            )
+        }
 
         if (bot.webSearchEnabled) {
             list += toolSchema(
                 "web_search",
-                "يبحث في محرك بحث Google العالمي ويعيد أحدث النتائج والروابط.",
+                "يبحث في محرك بحث Google العالمي باستخدام حساب المستخدم ويعيد أحدث النتائج والروابط.",
                 props = mapOf("query" to "STRING"),
                 required = listOf("query")
             )
