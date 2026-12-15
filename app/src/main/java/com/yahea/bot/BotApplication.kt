@@ -112,7 +112,7 @@ class AppContainer(val app: Application) {
         .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
         .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
         .dns(FastCachedDns())
-        .pingInterval(15, TimeUnit.SECONDS) // منع راوترات 3G من فصل الاتصال الصامت أثناء التفكير الطويل
+        .pingInterval(15, TimeUnit.SECONDS)
         .connectTimeout(25, TimeUnit.SECONDS)
         .readTimeout(90, TimeUnit.SECONDS)
         .writeTimeout(90, TimeUnit.SECONDS)
@@ -151,6 +151,12 @@ class AppContainer(val app: Application) {
 
     fun ensureDefaults() {
         applicationScope.launch {
+            // إعادة تنشيط المفاتيح العالقة من النسخة السابقة لمرة واحدة عند التحديث
+            if (prefs.getInt("key_health_fix_v3", 0) < 1) {
+                keyManager.resetAllCooldowns()
+                prefs.edit().putInt("key_health_fix_v3", 1).apply()
+            }
+
             val botDao = database.botDao()
             if (botDao.getBotCount() == 0) {
                 val now = System.currentTimeMillis()
