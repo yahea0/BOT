@@ -96,6 +96,36 @@ data class ChatMessageEntity(
     val timestampMs: Long = System.currentTimeMillis()
 )
 
+@Entity(
+    tableName = "memories",
+    indices = [Index(value = ["category"]), Index(value = ["updatedAtMs"])]
+)
+data class MemoryEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val botId: String = "GLOBAL",
+    val category: String = "fact",
+    val title: String,
+    val content: String,
+    val tags: String = "",
+    val importance: Int = 5,
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val updatedAtMs: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "task_plans",
+    indices = [Index(value = ["botId", "updatedAtMs"])]
+)
+data class TaskPlanEntity(
+    @PrimaryKey val id: String,
+    val botId: String,
+    val goal: String,
+    val stepsJson: String,
+    val status: String = "active",
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val updatedAtMs: Long = System.currentTimeMillis()
+)
+
 @Dao
 interface ApiKeyDao {
     @Query("SELECT * FROM api_keys ORDER BY id ASC")
@@ -183,14 +213,72 @@ interface ChatMessageDao {
     suspend fun clearBotHistory(botId: String)
 }
 
+@Dao
+interface MemoryDao {
+    @Query("SELECT * FROM memories ORDER BY importance DESC, updatedAtMs DESC")
+    fun observeAll(): Flow<List<MemoryEntity>>
+
+    @Query("SELECT * FROM memories ORDER BY importance DESC, updatedAtMs DESC")
+    suspend fun getAllOnce(): List<MemoryEntity>
+
+    @Query("SELECT * FROM memories WHERE id = :id LIMIT 1")
+    suspend fun getById(id: Long): MemoryEntity?
+
+    @Query("SELECT * FROM memories WHERE LOWER(title) = LOWER(:title) LIMIT 1")
+    suspend fun findByExactTitle(title: String): MemoryEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(memory: MemoryEntity): Long
+
+    @Query("""
+        SELECT * FROM memories
+        WHERE (:category = '' OR LOWER(category) = LOWER(:category))
+          AND (title LIKE '%' || :query || '%' OR content LIKE '%' || :query || '%' OR tags LIKE '%' || :query || '%')
+        ORDER BY importance DESC, updatedAtMs DESC
+        LIMIT :limit
+    """)
+    suspend fun searchLike(query: String, category: String, limit: Int): List<MemoryEntity>
+
+    @Query("""
+        SELECT * FROM memories
+        WHERE (:category = '' OR LOWER(category) = LOWER(:category))
+        ORDER BY importance DESC, updatedAtMs DESC
+        LIMIT :limit
+    """)
+    suspend fun getRecent(category: String, limit: Int): List<MemoryEntity>
+
+    @Query("DELETE FROM memories WHERE id = :id")
+    suspend fun deleteById(id: Long)
+
+    @Query("DELETE FROM memories")
+    suspend fun clearAll()
+}
+
+@Dao
+interface TaskPlanDao {
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(plan: TaskPlanEntity)
+
+    @Query("SELECT * FROM task_plans WHERE botId = :botId ORDER BY updatedAtMs DESC LIMIT 1")
+    suspend fun getLatestForBot(botId: String): TaskPlanEntity?
+
+    @Query("SELECT * FROM task_plans WHERE botId = :botId ORDER BY updatedAtMs DESC LIMIT 1")
+    fun observeLatestForBot(botId: String): Flow<TaskPlanEntity?>
+
+    @Query("DELETE FROM task_plans WHERE id = :id")
+    suspend fun deleteById(id: String)
+}
+
 @Database(
     entities = [
         ApiKeyEntity::class,
         GeminiModelEntity::class,
         BotEntity::class,
-        ChatMessageEntity::class
+        ChatMessageEntity::class,
+        MemoryEntity::class,
+        TaskPlanEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 abstract class BotDatabase : RoomDatabase() {
@@ -198,6 +286,8 @@ abstract class BotDatabase : RoomDatabase() {
     abstract fun geminiModelDao(): GeminiModelDao
     abstract fun botDao(): BotDao
     abstract fun chatMessageDao(): ChatMessageDao
+    abstract fun memoryDao(): MemoryDao
+    abstract fun taskPlanDao(): TaskPlanDao
 
     companion object {
         @Volatile
@@ -215,13 +305,51 @@ abstract class BotDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `memories` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `botId` TEXT NOT NULL,
+                        `category` TEXT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `content` TEXT NOT NULL,
+                        `tags` TEXT NOT NULL,
+                        `importance` INTEGER NOT NULL,
+                        `createdAtMs` INTEGER NOT NULL,
+                        `updatedAtMs` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_memories_category` ON `memories` (`category`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_memories_updatedAtMs` ON `memories` (`updatedAtMs`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `task_plans` (
+                        `id` TEXT NOT NULL,
+                        `botId` TEXT NOT NULL,
+                        `goal` TEXT NOT NULL,
+                        `stepsJson` TEXT NOT NULL,
+                        `status` TEXT NOT NULL,
+                        `createdAtMs` INTEGER NOT NULL,
+                        `updatedAtMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_task_plans_botId_updatedAtMs` ON `task_plans` (`botId`, `updatedAtMs`)")
+            }
+        }
+
         fun getInstance(context: Context): BotDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
                     context.applicationContext,
                     BotDatabase::class.java,
                     "monolith_bot.db"
-                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                     .fallbackToDestructiveMigration(true)
                     .build()
                     .also { INSTANCE = it }
