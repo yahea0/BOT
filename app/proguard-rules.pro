@@ -1,6 +1,9 @@
--keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
+-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod,JavascriptInterface
 -keepclassmembers class * {
     @kotlinx.serialization.Serializable <fields>;
+}
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
 }
 -keep,includedescriptorclasses class com.yahea.bot.**$$serializer { *; }
 -keepclassmembers class com.yahea.bot.** {
