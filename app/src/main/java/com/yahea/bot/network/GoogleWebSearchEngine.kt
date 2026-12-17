@@ -808,9 +808,68 @@ class GoogleWebViewSearcher(
             tsFilesMap[targetVirtualPath] = entryFileOrCode
         }
 
-        val filesPayloadJson = buildJsonObject {
-            tsFilesMap.forEach { (k, v) -> put(k, v) }
-        }.toString()
+        // تحميل ملفات تعريف المكتبة القياسية إن وُجدت محلياً في tools/runtime/ts_libs
+        val tsLibsDir = File(cachedTsFile.parentFile, "ts_libs")
+        if (tsLibsDir.isDirectory) {
+            tsLibsDir.listFiles()?.forEach { libFile ->
+                if (libFile.isFile && libFile.name.endsWith(".d.ts") && !tsFilesMap.containsKey(libFile.name)) {
+                    tsFilesMap[libFile.name] = libFile.readText()
+                }
+            }
+        }
+        val hasRealLib = tsFilesMap.keys.any { it.startsWith("lib.") && it.endsWith(".d.ts") }
+        if (!hasRealLib) {
+            // تعريفات قياسية مدمجة لمنع أخطاء TS2318/TS6053 (Cannot find global type / lib.d.ts not found)
+            tsFilesMap["lib.d.ts"] = """
+                interface Boolean {}
+                interface Function { (...args: any[]): any; call(...args: any[]): any; apply(thisArg: any, args?: any): any; bind(thisArg: any, ...args: any[]): any; }
+                interface IArguments { [index: number]: any; length: number; }
+                interface Number { toFixed(d?: number): string; toString(r?: number): string; }
+                interface Object { toString(): string; valueOf(): Object; hasOwnProperty(v: string | number | symbol): boolean; }
+                interface RegExp { test(s: string): boolean; exec(s: string): any; }
+                interface String { length: number; charAt(i: number): string; slice(s?: number, e?: number): string; split(sep: any): string[]; trim(): string; toLowerCase(): string; toUpperCase(): string; includes(s: string): boolean; replace(a: any, b: any): string; startsWith(s: string): boolean; endsWith(s: string): boolean; match(r: any): any; }
+                interface Array<T> { length: number; [n: number]: T; push(...items: T[]): number; pop(): T | undefined; shift(): T | undefined; unshift(...items: T[]): number; map<U>(cb: (v: T, i: number, a: T[]) => U): U[]; filter(cb: (v: T, i: number, a: T[]) => any): T[]; forEach(cb: (v: T, i: number, a: T[]) => void): void; find(cb: (v: T, i: number, a: T[]) => any): T | undefined; some(cb: (v: T, i: number, a: T[]) => any): boolean; every(cb: (v: T, i: number, a: T[]) => any): boolean; reduce<U>(cb: (acc: U, v: T, i: number) => U, init: U): U; join(sep?: string): string; slice(s?: number, e?: number): T[]; includes(v: T): boolean; indexOf(v: T): number; sort(cmp?: (a: T, b: T) => number): this; concat(...items: any[]): T[]; }
+                interface ReadonlyArray<T> { readonly length: number; readonly [n: number]: T; }
+                interface Promise<T> { then<R = T>(onf?: ((v: T) => R | PromiseLike<R>) | null, onr?: ((e: any) => any) | null): Promise<R>; catch<R = never>(onr?: ((e: any) => R | PromiseLike<R>) | null): Promise<T | R>; finally(onf?: (() => void) | null): Promise<T>; }
+                interface PromiseLike<T> { then<R = T>(onf?: ((v: T) => R | PromiseLike<R>) | null): PromiseLike<R>; }
+                interface PromiseConstructor { new <T>(exec: (resolve: (v: T | PromiseLike<T>) => void, reject: (r?: any) => void) => void): Promise<T>; resolve<T>(v: T | PromiseLike<T>): Promise<T>; resolve(): Promise<void>; reject<T = never>(r?: any): Promise<T>; all<T>(values: ReadonlyArray<T | PromiseLike<T>>): Promise<any[]>; }
+                declare var Promise: PromiseConstructor;
+                interface Error { name: string; message: string; stack?: string; }
+                declare var Error: { new (msg?: string): Error; (msg?: string): Error; };
+                interface Map<K, V> { size: number; get(k: K): V | undefined; set(k: K, v: V): this; has(k: K): boolean; delete(k: K): boolean; clear(): void; forEach(cb: (v: V, k: K) => void): void; }
+                declare var Map: { new <K = any, V = any>(): Map<K, V>; };
+                interface Set<T> { size: number; add(v: T): this; has(v: T): boolean; delete(v: T): boolean; clear(): void; forEach(cb: (v: T) => void): void; }
+                declare var Set: { new <T = any>(vals?: ReadonlyArray<T>): Set<T>; };
+                interface Date { getTime(): number; toISOString(): string; }
+                declare var Date: { new (v?: any): Date; now(): number; };
+                declare var Math: { abs(x: number): number; floor(x: number): number; ceil(x: number): number; round(x: number): number; max(...x: number[]): number; min(...x: number[]): number; pow(x: number, y: number): number; sqrt(x: number): number; random(): number; sin(x: number): number; cos(x: number): number; tan(x: number): number; PI: number; };
+                declare var JSON: { parse(t: string): any; stringify(v: any, r?: any, s?: any): string; };
+                declare var console: { log(...a: any[]): void; error(...a: any[]): void; warn(...a: any[]): void; info(...a: any[]): void; };
+                declare function setTimeout(cb: (...a: any[]) => void, ms?: number): any;
+                declare function clearTimeout(id: any): void;
+                declare function setInterval(cb: (...a: any[]) => void, ms?: number): any;
+                declare function clearInterval(id: any): void;
+                declare function parseInt(s: string, r?: number): number;
+                declare function parseFloat(s: string): number;
+                declare function isNaN(n: number): boolean;
+                declare var Object: { keys(o: any): string[]; values(o: any): any[]; entries(o: any): [string, any][]; assign(...a: any[]): any; freeze<T>(o: T): T; };
+                declare var Array: { isArray(a: any): a is any[]; from<T = any>(a: any): T[]; };
+                declare var globalThis: any;
+                declare var window: any;
+                declare var document: any;
+                declare function fetch(url: any, init?: any): Promise<any>;
+                type Partial<T> = { [P in keyof T]?: T[P]; };
+                type Required<T> = { [P in keyof T]-?: T[P]; };
+                type Readonly<T> = { readonly [P in keyof T]: T[P]; };
+                type Record<K extends keyof any, T> = { [P in K]: T; };
+                type Pick<T, K extends keyof T> = { [P in K]: T[P]; };
+                type Omit<T, K extends keyof any> = Pick<T, Exclude<keyof T, K>>;
+                type Exclude<T, U> = T extends U ? never : T;
+                type Extract<T, U> = T extends U ? T : never;
+                type NonNullable<T> = T & {};
+                type ReturnType<T extends (...args: any) => any> = T extends (...args: any) => infer R ? R : any;
+            """.trimIndent()
+        }
 
         val useLocalTs = cachedTsFile.exists() && cachedTsFile.length() > 100_000
         val tsScriptSrc = if (useLocalTs) {
@@ -819,68 +878,87 @@ class GoogleWebViewSearcher(
             "https://cdn.jsdelivr.net/npm/typescript@5.6.3/lib/typescript.js"
         }
 
+        val filesPayloadJson = buildJsonObject {
+            tsFilesMap.forEach { (k, v) -> put(k, v) }
+        }.toString()
+
         val htmlHost = """
             <!DOCTYPE html>
             <html>
             <head><meta charset="utf-8"><script src="$tsScriptSrc"></script></head>
             <body>
             <script>
-              window.__runTsCheck = function(filesJson, entryName, doEmit) {
-                if (typeof ts === 'undefined') {
-                  return JSON.stringify({ ok: false, report: "تعذر تحميل مترجم TypeScript (تأكد من الإنترنت أو ثبّت typescript.js من الترسانة)." });
-                }
-                const files = JSON.parse(filesJson);
-                const opts = {
-                  target: ts.ScriptTarget.ES2022,
-                  module: ts.ModuleKind.ESNext,
-                  jsx: ts.JsxEmit.React,
-                  strict: true,
-                  noEmit: !doEmit,
-                  skipLibCheck: true,
-                  esModuleInterop: true
-                };
-                const host = {
-                  getSourceFile: function(fileName, langVersion) {
-                    const clean = fileName.replace(/^\/+/, '');
-                    const src = files[clean];
-                    return src !== undefined ? ts.createSourceFile(clean, src, langVersion) : undefined;
-                  },
-                  getDefaultLibFileName: function() { return "lib.d.ts"; },
-                  writeFile: function(name, text) { emitted[name] = text; },
-                  getCurrentDirectory: function() { return ""; },
-                  getDirectories: function() { return []; },
-                  fileExists: function(fileName) { return files[fileName.replace(/^\/+/, '')] !== undefined; },
-                  readFile: function(fileName) { return files[fileName.replace(/^\/+/, '')]; },
-                  getCanonicalFileName: function(f) { return f; },
-                  useCaseSensitiveFileNames: function() { return true; },
-                  getNewLine: function() { return "\n"; }
-                };
-                const emitted = {};
-                const rootNames = Object.keys(files).filter(k => k.endsWith('.ts') || k.endsWith('.tsx'));
-                const program = ts.createProgram(rootNames.length ? rootNames : [entryName], opts, host);
-                const diags = ts.getPreEmitDiagnostics(program);
-                const formatted = diags.map(d => {
-                  const msg = ts.flattenDiagnosticMessageText(d.messageText, "\n");
-                  if (d.file && d.start !== undefined) {
-                    const pos = d.file.getLineAndCharacterOfPosition(d.start);
-                    return d.file.fileName + ":" + (pos.line + 1) + ":" + (pos.character + 1) + " - TS" + d.code + ": " + msg;
+              window.__runTsCheck = function(filesJson, entryName, doEmit, inlineOnly, hasRealLib) {
+                try {
+                  if (typeof ts === 'undefined') {
+                    return JSON.stringify({ ok: false, report: "تعذر تحميل مترجم TypeScript (تأكد من الإنترنت أو ثبّت typescript.js من الترسانة)." });
                   }
-                  return "TS" + d.code + ": " + msg;
-                });
-                if (doEmit) program.emit();
-                return JSON.stringify({
-                  ok: formatted.length === 0,
-                  errorCount: formatted.length,
-                  diagnostics: formatted,
-                  emitted: emitted
-                });
+                  const files = JSON.parse(filesJson);
+                  const opts = {
+                    target: ts.ScriptTarget.ES2022,
+                    module: ts.ModuleKind.ESNext,
+                    jsx: ts.JsxEmit.React,
+                    strict: true,
+                    noEmit: !doEmit,
+                    noLib: !hasRealLib,
+                    skipLibCheck: true,
+                    skipDefaultLibCheck: true,
+                    esModuleInterop: true
+                  };
+                  const emitted = {};
+                  const host = {
+                    getSourceFile: function(fileName, langVersion) {
+                      const clean = fileName.replace(/^\/+/, '');
+                      const src = files[clean];
+                      return src !== undefined ? ts.createSourceFile(clean, src, langVersion, true) : undefined;
+                    },
+                    getDefaultLibFileName: function() { return files["lib.es5.d.ts"] ? "lib.es5.d.ts" : "lib.d.ts"; },
+                    writeFile: function(name, text) { emitted[name] = text; },
+                    getCurrentDirectory: function() { return ""; },
+                    getDirectories: function() { return []; },
+                    fileExists: function(fileName) { return files[fileName.replace(/^\/+/, '')] !== undefined; },
+                    readFile: function(fileName) { return files[fileName.replace(/^\/+/, '')]; },
+                    getCanonicalFileName: function(f) { return f; },
+                    useCaseSensitiveFileNames: function() { return true; },
+                    getNewLine: function() { return "\n"; }
+                  };
+                  let rootNames;
+                  if (inlineOnly) {
+                    rootNames = [entryName];
+                    if (files["lib.d.ts"]) rootNames.push("lib.d.ts");
+                  } else {
+                    rootNames = Object.keys(files).filter(k => (k.endsWith('.ts') || k.endsWith('.tsx')) && !k.endsWith('.d.ts'));
+                    if (!rootNames.length) rootNames = [entryName];
+                  }
+                  const program = ts.createProgram(rootNames, opts, host);
+                  const diags = ts.getPreEmitDiagnostics(program);
+                  const formatted = diags.map(d => {
+                    const msg = ts.flattenDiagnosticMessageText(d.messageText, "\n");
+                    if (d.file && d.start !== undefined) {
+                      const pos = d.file.getLineAndCharacterOfPosition(d.start);
+                      return d.file.fileName + ":" + (pos.line + 1) + ":" + (pos.character + 1) + " - TS" + d.code + ": " + msg;
+                    }
+                    return "TS" + d.code + ": " + msg;
+                  });
+                  if (doEmit) {
+                    program.emit();
+                  }
+                  return JSON.stringify({
+                    ok: formatted.length === 0,
+                    errorCount: formatted.length,
+                    diagnostics: formatted,
+                    emitted: emitted
+                  });
+                } catch (err) {
+                  return JSON.stringify({ ok: false, report: "خطأ داخلي أثناء فحص TypeScript: " + String(err && err.stack ? err.stack : err) });
+                }
               };
             </script>
             </body>
             </html>
         """.trimIndent()
 
-        val rawOut = withTimeoutOrNull(25_000L) {
+        val rawOut = withTimeoutOrNull(45_000L) {
             suspendCancellableCoroutine<String?> { cont ->
                 val resumed = AtomicBoolean(false)
                 var wv: WebView? = null
@@ -901,7 +979,10 @@ class GoogleWebViewSearcher(
                                 }
                                 if (u.path == "/typescript.js" && cachedTsFile.exists()) {
                                     val r = WebResourceResponse("application/javascript", "UTF-8", FileInputStream(cachedTsFile))
-                                    r.responseHeaders = mapOf("Access-Control-Allow-Origin" to "*")
+                                    r.responseHeaders = mapOf(
+                                        "Access-Control-Allow-Origin" to "*",
+                                        "Cross-Origin-Resource-Policy" to "cross-origin"
+                                    )
                                     return r
                                 }
                             }
@@ -909,10 +990,31 @@ class GoogleWebViewSearcher(
                         }
 
                         override fun onPageFinished(view: WebView?, url: String?) {
-                            val callJs = "window.__runTsCheck(${JSONObject.quote(filesPayloadJson)}, ${JSONObject.quote(targetVirtualPath)}, $emitJs);"
-                            view?.evaluateJavascript(callJs) { out ->
-                                finish(unwrapJsString(out))
+                            val checkJs = """
+                                (function waitTs(tries) {
+                                  if (typeof ts !== 'undefined' && typeof window.__runTsCheck === 'function') {
+                                    return window.__runTsCheck(${JSONObject.quote(filesPayloadJson)}, ${JSONObject.quote(targetVirtualPath)}, $emitJs, $isInlineSnippet, $hasRealLib);
+                                  }
+                                  if (tries <= 0) {
+                                    return JSON.stringify({ ok: false, report: "انتهى وقت تحميل مترجم TypeScript داخل WebView." });
+                                  }
+                                  return "__WAIT__";
+                                })(1);
+                            """.trimIndent()
+                            fun poll(remaining: Int) {
+                                if (resumed.get()) return
+                                view?.evaluateJavascript(checkJs) { out ->
+                                    val un = unwrapJsString(out)
+                                    if (un == "__WAIT__" && remaining > 0) {
+                                        view.postDelayed({ poll(remaining - 1) }, 120L)
+                                    } else if (un == "__WAIT__") {
+                                        finish("{"ok":false,"report":"تعذر تهيئة مترجم TypeScript في المهلة المحددة."}")
+                                    } else {
+                                        finish(un)
+                                    }
+                                }
                             }
+                            poll(80)
                         }
                     }
                     loadUrl("https://ts.monolith.local/index.html")
