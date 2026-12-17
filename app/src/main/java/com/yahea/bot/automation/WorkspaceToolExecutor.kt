@@ -1185,59 +1185,158 @@ class WorkspaceToolExecutor(
 
     suspend fun setupAndInspectToolchain(action: String): Pair<Boolean, String> = withContext(Dispatchers.IO) {
         val runtimeDir = File(toolsDir(), "runtime").apply { mkdirs() }
+        val tsLibsDir = File(runtimeDir, "ts_libs").apply { mkdirs() }
         val dexDir = File(toolsDir(), "dex").apply { mkdirs() }
+        val binDir = File(toolsDir(), "bin").apply { mkdirs() }
         val pyodideDir = File(runtimeDir, "pyodide").apply { mkdirs() }
         val tsFile = File(runtimeDir, "typescript.js")
         val ecjFile = File(dexDir, "ecj.jar")
         val dxFile = File(dexDir, "dx.jar")
 
+        fun writeJavaWrappers() {
+            if (ecjFile.exists()) {
+                val javac = File(binDir, "javac")
+                javac.writeText(
+                    """#!/system/bin/sh
+exec dalvikvm -cp "${ecjFile.absolutePath}" org.eclipse.jdt.internal.compiler.batch.Main "$@"
+"""
+                )
+                javac.setExecutable(true, false)
+            }
+            if (dxFile.exists()) {
+                val dx = File(binDir, "dx")
+                dx.writeText(
+                    """#!/system/bin/sh
+exec dalvikvm -cp "${dxFile.absolutePath}" com.android.dx.command.Main "$@"
+"""
+                )
+                dx.setExecutable(true, false)
+            }
+        }
+
+        fun installTypescript(): Pair<Boolean, String> {
+            val r = downloadToFileWithMirrors(
+                listOf(
+                    "https://cdn.jsdelivr.net/npm/typescript@5.6.3/lib/typescript.js",
+                    "https://unpkg.com/typescript@5.6.3/lib/typescript.js"
+                ),
+                tsFile
+            )
+            if (r.isFailure) return false to "فشل تنزيل TypeScript: ${r.exceptionOrNull()?.message}"
+            val libs = listOf("lib.es5.d.ts", "lib.dom.d.ts")
+            var libsOk = 0
+            for (libName in libs) {
+                val libDest = File(tsLibsDir, libName)
+                if (!libDest.exists() || libDest.length() < 500) {
+                    val lr = downloadToFileWithMirrors(
+                        listOf(
+                            "https://cdn.jsdelivr.net/npm/typescript@5.6.3/lib/$libName",
+                            "https://unpkg.com/typescript@5.6.3/lib/$libName"
+                        ),
+                        libDest
+                    )
+                    if (lr.isSuccess) libsOk++
+                } else {
+                    libsOk++
+                }
+            }
+            return true to "تم تثبيت TypeScript 5.6.3 محلياً (${tsFile.length() / 1024} KB) + مكتبات التعريف ($libsOk/${libs.size}) ✓"
+        }
+
+        fun installEcj(): Pair<Boolean, String> {
+            val r = downloadToFileWithMirrors(
+                listOf(
+                    "https://repo1.maven.org/maven2/org/eclipse/jdt/ecj/3.38.0/ecj-3.38.0.jar",
+                    "https://maven-central.storage-download.googleapis.com/maven2/org/eclipse/jdt/ecj/3.38.0/ecj-3.38.0.jar"
+                ),
+                ecjFile
+            )
+            return if (r.isSuccess) {
+                writeJavaWrappers()
+                true to "تم تثبيت Eclipse Java Compiler (ecj.jar - ${ecjFile.length() / 1024} KB) + أمر javac داخل tools/bin ✓"
+            } else {
+                false to "فشل تنزيل ecj.jar: ${r.exceptionOrNull()?.message}"
+            }
+        }
+
+        fun installDx(): Pair<Boolean, String> {
+            val r = downloadToFileWithMirrors(
+                listOf(
+                    "https://repo1.maven.org/maven2/com/google/android/tools/dx/1.7/dx-1.7.jar",
+                    "https://maven-central.storage-download.googleapis.com/maven2/com/google/android/tools/dx/1.7/dx-1.7.jar"
+                ),
+                dxFile
+            )
+            return if (r.isSuccess) {
+                writeJavaWrappers()
+                true to "تم تثبيت Android DEX (dx.jar - ${dxFile.length() / 1024} KB) + أمر dx داخل tools/bin ✓"
+            } else {
+                false to "فشل تنزيل dx.jar: ${r.exceptionOrNull()?.message}"
+            }
+        }
+
+        fun installPyodide(): Pair<Boolean, String> {
+            val base = "https://cdn.jsdelivr.net/pyodide/v0.27.5/full"
+            val coreFiles = listOf("pyodide.js", "pyodide.asm.js", "pyodide.asm.wasm", "python_stdlib.zip", "pyodide-lock.json")
+            for (name in coreFiles) {
+                val out = File(pyodideDir, name)
+                if (!out.exists() || out.length() < 100) {
+                    val r = downloadToFileWithMirrors(listOf("$base/$name"), out)
+                    if (r.isFailure) {
+                        return false to "فشل تنزيل $name: ${r.exceptionOrNull()?.message}"
+                    }
+                }
+            }
+            return true to "تم تثبيت نواة Python 3 (Pyodide v0.27.5) محلياً للعمل بلا إنترنت + تنزيل الحزم تلقائياً عند الطلب ✓"
+        }
+
         when (action.lowercase().trim()) {
             "inspect" -> {
-                val binFiles = File(toolsDir(), "bin").listFiles()?.map { it.name }.orEmpty()
+                writeJavaWrappers()
+                val binFiles = binDir.listFiles()?.map { it.name }.orEmpty()
+                val tsLibsCount = tsLibsDir.listFiles()?.count { it.name.endsWith(".d.ts") } ?: 0
+                val pyCoreOk = File(pyodideDir, "pyodide.js").exists() && File(pyodideDir, "pyodide.asm.wasm").exists()
                 val termuxInstalled = File("/data/data/com.termux/files/usr/bin").exists()
                 true to buildString {
-                    append("=== حالة ترسانة الأدوات على الهاتف ===\n")
+                    append("=== حالة ترسانة الأدوات المدمجة (مستقلة عن Termux) ===\n")
                     append("• معمارية المعالج: ${Build.SUPPORTED_ABIS.joinToString(", ")}\n")
-                    append("• Python 3 العلمي (Pyodide WASM + NumPy/SymPy/Matplotlib): متوفر عبر run_python (الوضع المحلي الكامل: ${if (File(pyodideDir, "pyodide.js").exists()) "مثبت محلياً ✓" else "تلقائي من CDN + كاش"})\n")
-                    append("• مترجم TypeScript (tsc): ${if (tsFile.exists()) "مثبت محلياً (${tsFile.length() / 1024} KB) ✓" else "متاح عبر run_typescript_check (CDN أو التثبيت المحلي)"}\n")
-                    append("• Java Runtime (dalvikvm + dx.jar): dx.jar=${if (dxFile.exists()) "موجود ✓" else "غير موجود"} | ecj.jar=${if (ecjFile.exists()) "مثبت ✓" else "غير مثبت بعد"}\n")
+                    append("• Python 3 العلمي (Pyodide WASM): ${if (pyCoreOk) "مثبت محلياً ✓ (والحزم تُحمّل وتُخزّن تلقائياً)" else "تلقائي من CDN — يُنصح بالتثبيت المحلي"}\n")
+                    append("• مترجم TypeScript (tsc): ${if (tsFile.exists()) "مثبت محلياً (${tsFile.length() / 1024} KB) | مكتبات lib: $tsLibsCount ✓" else "غير مثبت محلياً (يستخدم تعريفات مدمجة مؤقتة)"}\n")
+                    append("• Java Runtime (dalvikvm): ecj.jar=${if (ecjFile.exists()) "مثبت ✓" else "غير مثبت"} | dx.jar=${if (dxFile.exists()) "مثبت ✓" else "غير مثبت"}\n")
                     append("• SQLite FTS4 + SQL Engine: مدمج أصلياً ✓\n")
                     append("• WebView Test Render (HTML5/JS): مدمج أصلياً ✓\n")
                     append("• أدوات tools/bin: ${if (binFiles.isEmpty()) "فارغ" else binFiles.joinToString(", ")}\n")
-                    append("• بيئة Termux: ${if (termuxInstalled) "مرتبطة تلقائياً في PATH ✓" else "غير مثبتة"}")
+                    append("• Termux: غير مطلوب (جميع الأدوات تعمل داخل التطبيق مباشرة)${if (termuxInstalled) " — مرتبط كخيار إضافي ✓" else ""}")
                 }
             }
 
-            "install_typescript" -> {
-                downloadToFile("https://cdn.jsdelivr.net/npm/typescript@5.6.3/lib/typescript.js", tsFile)
-                    .map { "تم تنزيل وتثبيت TypeScript 5.6.3 محلياً (${tsFile.length() / 1024} KB) ✓" }
-                    .let { res -> res.isSuccess to (res.getOrNull() ?: (res.exceptionOrNull()?.message ?: "فشل")) }
-            }
-
-            "install_ecj" -> {
-                val url = "https://repo1.maven.org/maven2/org/eclipse/jdt/ecj/3.38.0/ecj-3.38.0.jar"
-                downloadToFile(url, ecjFile)
-                    .map { "تم تنزيل Eclipse Java Compiler (ecj.jar - ${ecjFile.length() / 1024} KB) داخل tools/dex/ ✓" }
-                    .let { res -> res.isSuccess to (res.getOrNull() ?: (res.exceptionOrNull()?.message ?: "فشل")) }
-            }
-
-            "install_pyodide" -> {
-                val base = "https://cdn.jsdelivr.net/pyodide/v0.27.5/full"
-                val coreFiles = listOf("pyodide.js", "pyodide.asm.js", "pyodide.asm.wasm", "python_stdlib.zip", "pyodide-lock.json")
-                for (name in coreFiles) {
-                    val out = File(pyodideDir, name)
-                    if (!out.exists() || out.length() < 100) {
-                        val r = downloadToFile("$base/$name", out)
-                        if (r.isFailure) {
-                            return@withContext false to "فشل تنزيل $name: ${r.exceptionOrNull()?.message}"
-                        }
-                    }
+            "install_all" -> {
+                val results = mutableListOf<String>()
+                var allOk = true
+                listOf(installPyodide(), installTypescript(), installEcj(), installDx()).forEach { (ok, msg) ->
+                    if (!ok) allOk = false
+                    results.add("${if (ok) "✓" else "✕"} $msg")
                 }
-                true to "تم تنزيل وتثبيت نواة Python 3 (Pyodide v0.27.5) محلياً للعمل بلا إنترنت ✓"
+                allOk to results.joinToString("\n")
             }
 
-            else -> false to "إجراء غير معروف: $action (inspect, install_typescript, install_ecj, install_pyodide)"
+            "install_typescript" -> installTypescript()
+            "install_ecj" -> installEcj()
+            "install_dx" -> installDx()
+            "install_pyodide" -> installPyodide()
+
+            else -> false to "إجراء غير معروف: $action (inspect, install_all, install_typescript, install_ecj, install_dx, install_pyodide)"
         }
+    }
+
+    private fun downloadToFileWithMirrors(urls: List<String>, dest: File): Result<File> {
+        var lastErr: Throwable? = null
+        for (url in urls) {
+            val res = downloadToFile(url, dest)
+            if (res.isSuccess) return res
+            lastErr = res.exceptionOrNull()
+        }
+        return Result.failure(lastErr ?: Exception("فشل التنزيل من جميع المرايا"))
     }
 
     private fun downloadToFile(url: String, dest: File): Result<File> {
