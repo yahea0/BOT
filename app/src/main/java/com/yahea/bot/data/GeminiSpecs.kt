@@ -234,6 +234,14 @@ data class ToolExecutionLog(
     val success: Boolean = true
 )
 
+@Serializable
+data class TaskStepItem(
+    val index: Int,
+    val title: String,
+    val status: String = "pending",
+    val notes: String = ""
+)
+
 data class PendingAttachment(
     val id: String,
     val localPath: String,
