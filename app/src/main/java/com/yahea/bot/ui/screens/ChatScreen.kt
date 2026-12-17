@@ -5,6 +5,14 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.scale
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -344,6 +352,7 @@ fun ChatScreen(viewModel: MainViewModel) {
                                             liveThoughts = agentState.liveThoughtsText,
                                             liveAnswer = agentState.liveAnswerText,
                                             liveTools = agentState.liveToolLogs,
+                                            elapsedSeconds = agentState.elapsedSeconds,
                                             onOpenUrl = { url ->
                                                 runCatching {
                                                     context.startActivity(
@@ -361,6 +370,46 @@ fun ChatScreen(viewModel: MainViewModel) {
                                             onStop = { viewModel.stopAgentOrSpeech() }
                                         )
                                     }
+                                }
+                            }
+                        }
+                    }
+
+                    AnimatedVisibility(visible = !agentState.isRunning && agentState.canResume) {
+                        GlassContainer(
+                            shape = RoundedCornerShape(18.dp),
+                            brightVariant = true,
+                            padding = 12.dp,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "توقفت المهمة مؤقتاً",
+                                        color = MonoColors.PureWhite,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 13.sp
+                                    )
+                                    Text(
+                                        text = agentState.resumeErrorMessage?.take(140)
+                                            ?: "اضغط لاستكمال العمل من حيث انقطع تماماً دون إعادة.",
+                                        color = MonoColors.WhiteSecondary,
+                                        fontSize = 11.sp,
+                                        softWrap = true
+                                    )
+                                }
+                                GlassPrimaryButton(
+                                    onClick = { viewModel.resumeInterruptedTask() }
+                                ) {
+                                    Icon(Icons.Default.PlayArrow, null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("استكمال العمل", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                                 }
                             }
                         }
@@ -777,6 +826,7 @@ private fun LiveStreamingBubble(
     liveThoughts: String,
     liveAnswer: String,
     liveTools: List<ToolExecutionLog>,
+    elapsedSeconds: Long = 0L,
     onOpenUrl: (String) -> Unit,
     onCopyCode: (String) -> Unit,
     onPreviewHtml: (String, String) -> Unit,
@@ -784,6 +834,38 @@ private fun LiveStreamingBubble(
     onSaveCodeAsFile: (String, String) -> Unit,
     onStop: () -> Unit
 ) {
+    val infiniteTransition = rememberInfiniteTransition(label = "ai_studio_pulse")
+    val pulseScale by infiniteTransition.animateFloat(
+        initialValue = 0.78f,
+        targetValue = 1.22f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 850, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "pulse_scale"
+    )
+    val shimmerAlpha by infiniteTransition.animateFloat(
+        initialValue = 0.45f,
+        targetValue = 1.0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 900, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "shimmer_alpha"
+    )
+    val dot1 by infiniteTransition.animateFloat(
+        initialValue = 0.25f, targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(600), RepeatMode.Reverse), label = "d1"
+    )
+    val dot2 by infiniteTransition.animateFloat(
+        initialValue = 1f, targetValue = 0.25f,
+        animationSpec = infiniteRepeatable(tween(600), RepeatMode.Reverse), label = "d2"
+    )
+
+    val mins = elapsedSeconds / 60L
+    val secs = elapsedSeconds % 60L
+    val timerLabel = if (mins > 0) "${mins}د ${secs}ث" else "${secs}ث"
+
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.Start
@@ -795,20 +877,47 @@ private fun LiveStreamingBubble(
             modifier = Modifier.fillMaxWidth(0.95f)
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(14.dp),
-                        strokeWidth = 2.dp,
-                        color = MonoColors.PureWhite
+                Row(
+                    verticalAlignment = Alignment.Top,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .padding(top = 3.dp)
+                            .size(14.dp)
+                            .scale(pulseScale)
+                            .alpha(shimmerAlpha)
+                            .clip(CircleShape)
+                            .background(MonoColors.PureWhite)
                     )
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = statusText,
-                        color = MonoColors.PureWhite,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.weight(1f)
-                    )
+                    Spacer(Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = statusText,
+                            color = MonoColors.PureWhite,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            lineHeight = 17.sp,
+                            softWrap = true,
+                            modifier = Modifier.alpha(shimmerAlpha)
+                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier.padding(top = 2.dp)
+                        ) {
+                            Box(Modifier.size(4.dp).alpha(dot1).clip(CircleShape).background(MonoColors.WhiteSecondary))
+                            Box(Modifier.size(4.dp).alpha(dot2).clip(CircleShape).background(MonoColors.WhiteSecondary))
+                            Box(Modifier.size(4.dp).alpha(dot1).clip(CircleShape).background(MonoColors.WhiteSecondary))
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = "الوقت المنقضي: $timerLabel",
+                                color = MonoColors.WhiteMuted,
+                                fontSize = 10.sp
+                            )
+                        }
+                    }
+                    Spacer(Modifier.width(6.dp))
                     Surface(
                         color = MonoColors.GlassFrostMid,
                         shape = RoundedCornerShape(10.dp),
@@ -818,7 +927,7 @@ private fun LiveStreamingBubble(
                             "إيقاف",
                             color = MonoColors.PureWhite,
                             fontSize = 10.sp,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                         )
                     }
                 }
@@ -833,16 +942,30 @@ private fun LiveStreamingBubble(
                             .padding(8.dp)
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Default.Psychology, null, tint = MonoColors.PureWhite, modifier = Modifier.size(14.dp))
-                            Spacer(Modifier.width(5.dp))
-                            Text("تفكير النموذج (بث حي)...", color = MonoColors.PureWhite, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            Icon(
+                                Icons.Default.Psychology,
+                                null,
+                                tint = MonoColors.PureWhite,
+                                modifier = Modifier
+                                    .size(15.dp)
+                                    .alpha(shimmerAlpha)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                "جاري التفكير (بث حي)...",
+                                color = MonoColors.PureWhite,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.alpha(shimmerAlpha)
+                            )
                         }
                         Spacer(Modifier.height(4.dp))
                         Text(
                             text = liveThoughts,
                             color = MonoColors.WhiteSecondary,
                             fontSize = 11.sp,
-                            lineHeight = 16.sp
+                            lineHeight = 16.sp,
+                            softWrap = true
                         )
                     }
                 }
@@ -855,19 +978,26 @@ private fun LiveStreamingBubble(
                             .background(Color(0x66121212))
                             .border(1.dp, MonoColors.BorderHairline, RoundedCornerShape(12.dp))
                             .padding(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(Icons.Default.PhoneAndroid, null, tint = MonoColors.PureWhite, modifier = Modifier.size(13.dp))
                             Spacer(Modifier.width(5.dp))
-                            Text("الخطوات المنفذة (${liveTools.size}):", color = MonoColors.PureWhite, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            Text(
+                                "الخطوات المنفذة (${liveTools.size}):",
+                                color = MonoColors.PureWhite,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            )
                         }
-                        liveTools.takeLast(12).forEachIndexed { idx, log ->
-                            val realNum = (liveTools.size - minOf(liveTools.size, 12)) + idx + 1
+                        liveTools.takeLast(14).forEachIndexed { idx, log ->
+                            val realNum = (liveTools.size - minOf(liveTools.size, 14)) + idx + 1
                             Text(
                                 text = "$realNum. ${if (log.success) "✓" else "✕"} ${log.summary}",
                                 color = MonoColors.WhiteSecondary,
-                                fontSize = 11.sp
+                                fontSize = 11.sp,
+                                lineHeight = 16.sp,
+                                softWrap = true
                             )
                         }
                     }
@@ -1129,7 +1259,11 @@ private fun LiveStatusStrip(
                         },
                         color = MonoColors.PureWhite,
                         fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold
+                        lineHeight = 15.sp,
+                        maxLines = 2,
+                        softWrap = true,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.widthIn(max = 260.dp)
                     )
                 }
             }
