@@ -406,6 +406,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         container.agentEngine.retryMessage(bot.id, message)
     }
 
+    fun resumeInterruptedTask() {
+        val botId = container.agentEngine.state.value.resumeBotId ?: activeBot.value?.id ?: return
+        container.agentEngine.resumeInterruptedTask(botId)
+    }
+
     fun toggleDirectVoiceTalk() {
         val bot = activeBot.value ?: return
         if (isListening.value) {
