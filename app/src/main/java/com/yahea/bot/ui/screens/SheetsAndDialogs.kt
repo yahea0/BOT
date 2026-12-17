@@ -767,11 +767,19 @@ fun WorkspaceTerminalDialog(
                             }
 
                             GlassPrimaryButton(
+                                onClick = { viewModel.installToolchainAsset("install_all") },
+                                enabled = !isInstalling,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("تثبيت جميع الأدوات تلقائياً (بدون Termux)", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
+
+                            GlassSecondaryButton(
                                 onClick = { viewModel.installToolchainAsset("install_pyodide") },
                                 enabled = !isInstalling,
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                Text("تنزيل نواة Python 3 (Pyodide) للعمل بلا إنترنت (~16MB)", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                Text("تنزيل نواة Python 3 (Pyodide) للعمل بلا إنترنت (~16MB)", fontSize = 12.sp)
                             }
 
                             GlassSecondaryButton(
@@ -779,7 +787,7 @@ fun WorkspaceTerminalDialog(
                                 enabled = !isInstalling,
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                Text("تنزيل مترجم TypeScript 5.6 محلياً (~9MB)", fontSize = 12.sp)
+                                Text("تنزيل مترجم TypeScript 5.6 + مكتبات التعريف (~9MB)", fontSize = 12.sp)
                             }
 
                             GlassSecondaryButton(
@@ -787,7 +795,15 @@ fun WorkspaceTerminalDialog(
                                 enabled = !isInstalling,
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                Text("تنزيل مترجم Java (ecj.jar) للعمل مع dx.jar", fontSize = 12.sp)
+                                Text("تنزيل مترجم Java (ecj.jar) + أمر javac", fontSize = 12.sp)
+                            }
+
+                            GlassSecondaryButton(
+                                onClick = { viewModel.installToolchainAsset("install_dx") },
+                                enabled = !isInstalling,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("تنزيل مترجم DEX (dx.jar) + أمر dx", fontSize = 12.sp)
                             }
                         }
                     }
