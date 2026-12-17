@@ -2,15 +2,19 @@ package com.yahea.bot.automation
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.app.Notification
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -27,6 +31,13 @@ data class InstalledAppInfo(
     val packageName: String
 )
 
+data class CapturedNotification(
+    val packageName: String,
+    val title: String,
+    val text: String,
+    val timestampMs: Long
+)
+
 class BotAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
@@ -41,7 +52,57 @@ class BotAccessibilityService : AccessibilityService() {
         if (!pkg.isNullOrBlank()) {
             _currentPackage.value = pkg
         }
+
+        if (event?.eventType == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED) {
+            captureNotificationEvent(event)
+        }
+
         _lastScreenEventMs.value = System.currentTimeMillis()
+    }
+
+    private fun captureNotificationEvent(event: AccessibilityEvent) {
+        try {
+            val pkg = event.packageName?.toString() ?: return
+            if (pkg == packageName) return
+
+            val parcelable = event.parcelableData
+            var title = ""
+            var body = ""
+
+            if (parcelable is Notification) {
+                val extras = parcelable.extras
+                title = extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
+                val bigText = extras?.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim()
+                val normalText = extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim()
+                body = (bigText?.takeIf { it.isNotEmpty() } ?: normalText).orEmpty()
+            }
+
+            if (body.isBlank() && event.text.isNotEmpty()) {
+                body = event.text.joinToString(" | ") { it?.toString().orEmpty() }.trim()
+            }
+
+            if (title.isBlank() && body.isBlank()) return
+
+            synchronized(notificationBuffer) {
+                val last = notificationBuffer.lastOrNull()
+                val now = System.currentTimeMillis()
+                if (last != null && last.packageName == pkg && last.title == title && last.text == body && now - last.timestampMs < 2000L) {
+                    return
+                }
+                if (notificationBuffer.size >= 80) {
+                    notificationBuffer.removeFirst()
+                }
+                notificationBuffer.addLast(
+                    CapturedNotification(
+                        packageName = pkg,
+                        title = title,
+                        text = body.take(600),
+                        timestampMs = now
+                    )
+                )
+            }
+        } catch (_: Exception) {
+        }
     }
 
     override fun onInterrupt() {
@@ -102,9 +163,6 @@ class BotAccessibilityService : AccessibilityService() {
         return dispatchSingleGesture(GestureDescription.Builder().addStroke(stroke).build())
     }
 
-    /**
-     * يحول النسبة المئوية (0..1000) إلى إحداثيات الشاشة الحقيقية بدقة 100% مهما كانت درجة ضغط الصورة
-     */
     suspend fun tapNormalized(xThousand: Float, yThousand: Float): Pair<Boolean, Pair<Int, Int>> {
         val dm = resources.displayMetrics
         val realX = (xThousand.coerceIn(0f, 1000f) / 1000f) * dm.widthPixels.toFloat()
@@ -449,5 +507,109 @@ class BotAccessibilityService : AccessibilityService() {
 
         private val _currentPackage = MutableStateFlow("")
         val currentPackage: StateFlow<String> = _currentPackage.asStateFlow()
+
+        private val notificationBuffer = ArrayDeque<CapturedNotification>(80)
+
+        fun getCapturedNotifications(limit: Int = 20, packageFilter: String = ""): List<CapturedNotification> {
+            synchronized(notificationBuffer) {
+                return notificationBuffer
+                    .filter { packageFilter.isBlank() || it.packageName.contains(packageFilter, ignoreCase = true) }
+                    .takeLast(limit.coerceIn(1, 80))
+                    .reversed()
+            }
+        }
+
+        fun clearCapturedNotifications() {
+            synchronized(notificationBuffer) {
+                notificationBuffer.clear()
+            }
+        }
+
+        fun getClipboardText(context: Context): Pair<Boolean, String> {
+            return try {
+                val cm = context.getSystemService(ClipboardManager::class.java)
+                val clip = cm?.primaryClip
+                if (clip == null || clip.itemCount == 0) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        false to "الحافظة فارغة أو محمية بسياسة التركيز في Android 13 عندما يكون التطبيق في الخلفية."
+                    } else {
+                        true to "(الحافظة فارغة)"
+                    }
+                } else {
+                    val txt = clip.getItemAt(0).coerceToText(context)?.toString().orEmpty()
+                    true to txt
+                }
+            } catch (e: Exception) {
+                false to (e.message ?: "تعذر قراءة الحافظة")
+            }
+        }
+
+        fun setClipboardText(context: Context, text: String, label: String = "Monolith"): Pair<Boolean, String> {
+            return try {
+                val cm = context.getSystemService(ClipboardManager::class.java)
+                cm?.setPrimaryClip(ClipData.newPlainText(label, text))
+                true to "تم نسخ النص إلى الحافظة (${text.length} حرف)."
+            } catch (e: Exception) {
+                false to (e.message ?: "تعذر الكتابة في الحافظة")
+            }
+        }
+
+        fun launchSystemIntent(
+            context: Context,
+            actionType: String,
+            target: String,
+            extraText: String = ""
+        ): Pair<Boolean, String> {
+            return try {
+                val intent: Intent = when (actionType.lowercase()) {
+                    "url", "deep_link", "uri" -> {
+                        Intent(Intent.ACTION_VIEW, Uri.parse(target.trim()))
+                    }
+                    "dial", "phone" -> {
+                        val num = target.trim().removePrefix("tel:")
+                        Intent(Intent.ACTION_DIAL, Uri.parse("tel:$num"))
+                    }
+                    "share_text" -> {
+                        val send = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_TEXT, extraText.ifBlank { target })
+                        }
+                        Intent.createChooser(send, "مشاركة")
+                    }
+                    "settings" -> {
+                        when (target.lowercase().trim()) {
+                            "wifi" -> Intent(Settings.ACTION_WIFI_SETTINGS)
+                            "bluetooth" -> Intent(Settings.ACTION_BLUETOOTH_SETTINGS)
+                            "display" -> Intent(Settings.ACTION_DISPLAY_SETTINGS)
+                            "sound" -> Intent(Settings.ACTION_SOUND_SETTINGS)
+                            "battery" -> Intent(Settings.ACTION_BATTERY_SAVER_SETTINGS)
+                            "storage" -> Intent(Settings.ACTION_INTERNAL_STORAGE_SETTINGS)
+                            "apps" -> Intent(Settings.ACTION_APPLICATION_SETTINGS)
+                            "app_details" -> Intent(
+                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.parse("package:${extraText.ifBlank { context.packageName }}")
+                            )
+                            "accessibility" -> Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                            "overlay" -> Intent(
+                                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                Uri.parse("package:${context.packageName}")
+                            )
+                            "developer" -> Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)
+                            "network", "wireless" -> Intent(Settings.ACTION_WIRELESS_SETTINGS)
+                            "location" -> Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)
+                            else -> Intent(Settings.ACTION_SETTINGS)
+                        }
+                    }
+                    else -> {
+                        Intent(Intent.ACTION_VIEW, Uri.parse(target.trim()))
+                    }
+                }
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                context.startActivity(intent)
+                true to "تم تنفيذ Intent بنجاح ($actionType -> $target)"
+            } catch (e: Exception) {
+                false to "فشل تنفيذ Intent: ${e.message}"
+            }
+        }
     }
 }
