@@ -258,6 +258,7 @@ fun ChatScreen(viewModel: MainViewModel) {
                         },
                         onOpenTerminal = {
                             viewModel.refreshWorkspaceFiles()
+                            viewModel.inspectToolchain()
                             showTerminalWorkspaceDialog = true
                         },
                         onOpenGoogleLogin = { showGoogleLoginDialog = true },
@@ -496,7 +497,7 @@ fun ChatScreen(viewModel: MainViewModel) {
                                             }
                                         )
                                         DropdownMenuItem(
-                                            text = { Text("إرسال ملف (PDF / HTML / مستند / أي ملف)", color = MonoColors.PureWhite) },
+                                            text = { Text("إرسال ملف (PDF / DOCX / XLSX / HTML / أي ملف)", color = MonoColors.PureWhite) },
                                             leadingIcon = { Icon(Icons.Default.AttachFile, null, tint = MonoColors.PureWhite) },
                                             onClick = {
                                                 showAttachMenu = false
@@ -621,7 +622,7 @@ fun ChatScreen(viewModel: MainViewModel) {
                 BotEditorDialog(
                     existingBot = showBotEditorDialog,
                     availableModels = models,
-                    onSave = { name, desc, prompt, modelId, tLevel, tBudget, incThoughts, temp, ctxLimit, web, phone, live, voice ->
+                    onSave = { name, desc, prompt, modelId, tLevel, tBudget, incThoughts, temp, ctxLimit, web, phone, coding, live, voice ->
                         viewModel.saveBot(
                             existingId = showBotEditorDialog?.id,
                             name = name,
@@ -635,6 +636,7 @@ fun ChatScreen(viewModel: MainViewModel) {
                             contextTokenLimit = ctxLimit,
                             webSearchEnabled = web,
                             phoneControlEnabled = phone,
+                            codingToolsEnabled = coding,
                             liveVisionEnabled = live,
                             voiceRepliesEnabled = voice
                         )
@@ -1070,7 +1072,7 @@ private fun LiveStatusStrip(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Default.Terminal, null, tint = MonoColors.PureWhite, modifier = Modifier.size(14.dp))
                 Spacer(Modifier.width(4.dp))
-                Text("الطرفية والمشاريع", color = MonoColors.PureWhite, fontSize = 11.sp)
+                Text("الترسانة والذاكرة", color = MonoColors.PureWhite, fontSize = 11.sp)
             }
         }
 
@@ -1171,7 +1173,7 @@ private fun EmptyGlassWelcome(
         Spacer(Modifier.height(6.dp))
         Text(
             text = bot?.description?.ifBlank { null }
-                ?: "مساعد ذكي متكامل يرى الشاشة، يتحكم بالهاتف، يبرمج، ويبحث عبر Google العالمي.",
+                ?: "ترسانة ذكاء اصطناعي متكاملة: Python 3، مختبر WebView، TypeScript، SQLite، ذاكرة دائمة، بحث عالمي، والتحكم بالهاتف.",
             color = MonoColors.WhiteSecondary,
             fontSize = 13.sp
         )
@@ -1198,10 +1200,10 @@ private fun EmptyGlassWelcome(
         }
 
         val suggestions = listOf(
-            "افتح الإعدادات وتحقق من اتصال الواي فاي" to false,
-            "انظر للشاشة الآن وأخبرني ماذا يظهر عليها" to true,
-            "صمم لي صفحة HTML للعبة تفاعلية رائعة" to false,
-            "أنشئ مشروعاً في مساحة العمل واختبره بالطرفية" to false
+            "افحص جاهزية أدوات التطوير في بيئتي وأعطني التقرير" to false,
+            "صمم لي لعبة HTML5 تفاعلية في workspace واختبرها عبر WebView وأرسلها لي" to false,
+            "شغّل تحليلاً رياضياً بـ Python مع رسم بياني بـ Matplotlib وافحصه" to false,
+            "انظر للشاشة الآن وأخبرني ماذا يظهر عليها" to true
         )
         suggestions.forEach { (prompt, withScreen) ->
             GlassContainer(
