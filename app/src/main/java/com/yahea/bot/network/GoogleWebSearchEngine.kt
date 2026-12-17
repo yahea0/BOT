@@ -1008,7 +1008,7 @@ class GoogleWebViewSearcher(
                                     if (un == "__WAIT__" && remaining > 0) {
                                         view.postDelayed({ poll(remaining - 1) }, 120L)
                                     } else if (un == "__WAIT__") {
-                                        finish("{"ok":false,"report":"تعذر تهيئة مترجم TypeScript في المهلة المحددة."}")
+                                        finish("""{"ok":false,"report":"تعذر تهيئة مترجم TypeScript في المهلة المحددة."}""")
                                     } else {
                                         finish(un)
                                     }
