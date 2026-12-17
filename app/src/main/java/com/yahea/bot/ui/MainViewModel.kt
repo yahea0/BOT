@@ -14,8 +14,10 @@ import com.yahea.bot.data.ApiKeyEntity
 import com.yahea.bot.data.BotEntity
 import com.yahea.bot.data.ChatMessageEntity
 import com.yahea.bot.data.GeminiModelEntity
+import com.yahea.bot.data.MemoryEntity
 import com.yahea.bot.data.ModelCapabilityResolver
 import com.yahea.bot.data.PendingAttachment
+import com.yahea.bot.data.TaskPlanEntity
 import com.yahea.bot.data.ThinkingLevelOption
 import com.yahea.bot.overlay.FloatingHudService
 import com.yahea.bot.utils.FileUtils
@@ -59,6 +61,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val memories: StateFlow<List<MemoryEntity>> = container.memoryAndTaskEngine.observeAllMemories()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val activeTaskPlan: StateFlow<TaskPlanEntity?> = activeBot
+        .flatMapLatest { bot ->
+            if (bot == null) flowOf(null) else container.memoryAndTaskEngine.observeLatestTaskPlan(bot.id)
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
     val apiKeys: StateFlow<List<ApiKeyEntity>> = container.keyManager.observeKeys()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
@@ -98,11 +109,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _workspaceFiles = MutableStateFlow<List<File>>(emptyList())
     val workspaceFiles: StateFlow<List<File>> = _workspaceFiles.asStateFlow()
 
-    private val _terminalOutput = MutableStateFlow("جاهز لتنفيذ أوامر Shell داخل مساحة العمل...")
+    private val _terminalOutput = MutableStateFlow("جاهز لتنفيذ أوامر Shell في الجلسة المستمرة...")
     val terminalOutput: StateFlow<String> = _terminalOutput.asStateFlow()
 
     private val _isRunningTerminal = MutableStateFlow(false)
     val isRunningTerminal: StateFlow<Boolean> = _isRunningTerminal.asStateFlow()
+
+    private val _toolchainReport = MutableStateFlow("اضغط فحص لمعاينة حالة الأدوات والبيئات...")
+    val toolchainReport: StateFlow<String> = _toolchainReport.asStateFlow()
+
+    private val _isInstallingTool = MutableStateFlow(false)
+    val isInstallingTool: StateFlow<Boolean> = _isInstallingTool.asStateFlow()
 
     private val _toastMessage = MutableStateFlow<String?>(null)
     val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
@@ -110,6 +127,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     init {
         refreshPermissionsState()
         refreshWorkspaceFiles()
+        inspectToolchain()
         viewModelScope.launch {
             container.keyManager.clearExpiredAndTransientCooldownsOnBoot()
         }
@@ -141,6 +159,50 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun inspectToolchain() {
+        viewModelScope.launch {
+            val (_, report) = container.workspaceTools.setupAndInspectToolchain("inspect")
+            _toolchainReport.value = report
+        }
+    }
+
+    fun installToolchainAsset(action: String) {
+        if (_isInstallingTool.value) return
+        viewModelScope.launch {
+            _isInstallingTool.value = true
+            try {
+                val (ok, msg) = container.workspaceTools.setupAndInspectToolchain(action)
+                _toastMessage.value = msg
+                if (ok) {
+                    val (_, report) = container.workspaceTools.setupAndInspectToolchain("inspect")
+                    _toolchainReport.value = report
+                }
+            } finally {
+                _isInstallingTool.value = false
+            }
+        }
+    }
+
+    fun deleteMemory(id: Long) {
+        viewModelScope.launch {
+            val (_, msg) = container.memoryAndTaskEngine.deleteMemory(id)
+            _toastMessage.value = msg
+        }
+    }
+
+    fun clearActiveTaskPlan() {
+        val botId = activeBot.value?.id ?: return
+        viewModelScope.launch {
+            container.memoryAndTaskEngine.handleTaskTracker("clear", botId)
+            _toastMessage.value = "تم مسح خطة العمل الحالية."
+        }
+    }
+
+    fun resetTerminalSession() {
+        container.terminalExecutor.resetShellSession()
+        _terminalOutput.value = "تمت إعادة تعيين الجلسة إلى جذر workspace ✓"
+    }
+
     fun runQuickTerminalCommand(command: String) {
         if (command.isBlank() || _isRunningTerminal.value) return
         viewModelScope.launch {
@@ -149,7 +211,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val res = container.terminalExecutor.runShellCommand(command, 25)
                 _terminalOutput.value = buildString {
                     append("$ $command\n")
-                    append("ExitCode: ${res.exitCode}\n")
+                    append("CWD: ${container.terminalExecutor.getCurrentWorkingDirPath()} | ExitCode: ${res.exitCode}\n")
                     if (res.stdout.isNotBlank()) append("${res.stdout}\n")
                     if (res.stderr.isNotBlank()) append("ERR: ${res.stderr}")
                 }.trim()
@@ -172,12 +234,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val ext = when (language.lowercase()) {
                 "html", "htm" -> "html"
                 "js", "javascript" -> "js"
+                "ts", "typescript" -> "ts"
                 "py", "python" -> "py"
                 "kt", "kotlin" -> "kt"
                 "json" -> "json"
                 "css" -> "css"
                 "sh", "bash" -> "sh"
                 "xml" -> "xml"
+                "sql" -> "sql"
                 else -> "txt"
             }
             val fileName = "monolith_code_${System.currentTimeMillis()}.$ext"
@@ -242,6 +306,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         contextTokenLimit: Int,
         webSearchEnabled: Boolean,
         phoneControlEnabled: Boolean,
+        codingToolsEnabled: Boolean = true,
         liveVisionEnabled: Boolean,
         voiceRepliesEnabled: Boolean
     ) {
@@ -271,6 +336,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 contextTokenLimit = contextTokenLimit.coerceIn(8192, 2_000_000),
                 webSearchEnabled = webSearchEnabled,
                 phoneControlEnabled = phoneControlEnabled,
+                codingToolsEnabled = codingToolsEnabled,
                 liveVisionEnabled = liveVisionEnabled,
                 voiceRepliesEnabled = voiceRepliesEnabled,
                 createdAt = old?.createdAt ?: now,
