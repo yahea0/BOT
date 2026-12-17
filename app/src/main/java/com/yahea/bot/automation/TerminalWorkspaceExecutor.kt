@@ -4,6 +4,8 @@ import android.content.Context
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 data class ShellExecutionResult(
@@ -13,30 +15,115 @@ data class ShellExecutionResult(
     val timedOut: Boolean = false
 )
 
+private data class BackgroundProcessRecord(
+    val id: String,
+    val command: String,
+    val process: Process,
+    val logFile: File,
+    val startedAtMs: Long
+)
+
 class TerminalWorkspaceExecutor(private val context: Context) {
 
     val workspaceRoot: File
         get() = File(context.filesDir, "workspace").apply { mkdirs() }
 
-    suspend fun runShellCommand(command: String, timeoutSeconds: Int = 20): ShellExecutionResult =
+    val toolsRoot: File
+        get() = File(context.filesDir, "tools").apply { mkdirs() }
+
+    private val logsDir: File
+        get() = File(workspaceRoot, ".monolith_logs").apply { mkdirs() }
+
+    private val tmpDir: File
+        get() = File(context.cacheDir, "shell_tmp").apply { mkdirs() }
+
+    @Volatile
+    private var currentWorkingDir: File = workspaceRoot
+
+    private val persistentEnv = ConcurrentHashMap<String, String>()
+    private val backgroundProcesses = ConcurrentHashMap<String, BackgroundProcessRecord>()
+
+    fun getCurrentWorkingDirPath(): String = currentWorkingDir.absolutePath
+
+    fun resetShellSession() {
+        currentWorkingDir = workspaceRoot
+        persistentEnv.clear()
+    }
+
+    private fun buildEnvironment(pb: ProcessBuilder) {
+        val binDir = File(toolsRoot, "bin").apply { mkdirs() }
+        val libDir = File(toolsRoot, "lib").apply { mkdirs() }
+        val dexDir = File(toolsRoot, "dex").apply { mkdirs() }
+        val termuxBin = "/data/data/com.termux/files/usr/bin"
+        val termuxLib = "/data/data/com.termux/files/usr/lib"
+
+        val basePath = pb.environment()["PATH"] ?: "/system/bin:/system/xbin:/vendor/bin"
+        val composedPath = buildList {
+            add(binDir.absolutePath)
+            if (File(termuxBin).exists()) add(termuxBin)
+            add(basePath)
+        }.joinToString(":")
+
+        val existingLd = pb.environment()["LD_LIBRARY_PATH"].orEmpty()
+        val composedLd = buildList {
+            add(libDir.absolutePath)
+            if (File(termuxLib).exists()) add(termuxLib)
+            if (existingLd.isNotBlank()) add(existingLd)
+        }.joinToString(":")
+
+        pb.environment()["HOME"] = workspaceRoot.absolutePath
+        pb.environment()["WORKSPACE"] = workspaceRoot.absolutePath
+        pb.environment()["TOOLS_DIR"] = toolsRoot.absolutePath
+        pb.environment()["DEX_DIR"] = dexDir.absolutePath
+        pb.environment()["TMPDIR"] = tmpDir.absolutePath
+        pb.environment()["PATH"] = composedPath
+        if (composedLd.isNotBlank()) pb.environment()["LD_LIBRARY_PATH"] = composedLd
+        persistentEnv.forEach { (k, v) -> pb.environment()[k] = v }
+    }
+
+    suspend fun runShellCommand(command: String, timeoutSeconds: Int = 25): ShellExecutionResult =
         withContext(Dispatchers.IO) {
-            val safeTimeout = timeoutSeconds.coerceIn(2, 60).toLong()
+            val safeTimeout = timeoutSeconds.coerceIn(2, 120).toLong()
+            if (!currentWorkingDir.exists() || !currentWorkingDir.isDirectory) {
+                currentWorkingDir = workspaceRoot
+            }
+
+            // التقاط أوامر export البسيطة لتثبيتها في الجلسة
+            Regex("^\\s*export\\s+([A-Za-z_][A-Za-z0-9_]*)=(.+)$", RegexOption.MULTILINE)
+                .findAll(command)
+                .forEach { m ->
+                    val k = m.groupValues[1]
+                    val v = m.groupValues[2].trim().trim('"', '\'')
+                    if (!v.contains('$') && !v.contains(';')) {
+                        persistentEnv[k] = v
+                    }
+                }
+
+            val pwdMarker = "__MONOLITH_PWD__:"
+            val wrappedCmd = buildString {
+                append(command.trimEnd())
+                append('\n')
+                append("__MONOLITH_EC=$?\n")
+                append("printf '\\n$pwdMarker%s\\n' \"$(pwd)\"\n")
+                append("exit \$__MONOLITH_EC\n")
+            }
+
             var process: Process? = null
             try {
-                val pb = ProcessBuilder("sh", "-c", command)
-                pb.directory(workspaceRoot)
-                pb.environment()["HOME"] = workspaceRoot.absolutePath
-                pb.environment()["WORKSPACE"] = workspaceRoot.absolutePath
+                val pb = ProcessBuilder("sh", "-c", wrappedCmd)
+                pb.directory(currentWorkingDir)
+                buildEnvironment(pb)
                 process = pb.start()
 
                 val outBuf = StringBuilder()
                 val errBuf = StringBuilder()
+                val maxCaptureChars = 250_000
 
                 val tOut = Thread {
                     try {
                         process.inputStream.bufferedReader().use { r ->
                             var line: String?
-                            while (r.readLine().also { line = it } != null && outBuf.length < 24_000) {
+                            while (r.readLine().also { line = it } != null && outBuf.length < maxCaptureChars) {
                                 outBuf.append(line).append('\n')
                             }
                         }
@@ -47,7 +134,7 @@ class TerminalWorkspaceExecutor(private val context: Context) {
                     try {
                         process.errorStream.bufferedReader().use { r ->
                             var line: String?
-                            while (r.readLine().also { line = it } != null && errBuf.length < 12_000) {
+                            while (r.readLine().also { line = it } != null && errBuf.length < 100_000) {
                                 errBuf.append(line).append('\n')
                             }
                         }
@@ -62,9 +149,10 @@ class TerminalWorkspaceExecutor(private val context: Context) {
                     process.destroyForcibly()
                     tOut.join(400)
                     tErr.join(400)
+                    val partialOut = smartTruncateOutput(outBuf.toString().trim(), "timeout")
                     return@withContext ShellExecutionResult(
                         exitCode = -1,
-                        stdout = outBuf.toString().trim(),
+                        stdout = partialOut,
                         stderr = "انتهت مهلة تنفيذ الأمر ($safeTimeout ثانية).",
                         timedOut = true
                     )
@@ -72,10 +160,25 @@ class TerminalWorkspaceExecutor(private val context: Context) {
 
                 tOut.join(1000)
                 tErr.join(1000)
+
+                val rawOutLines = outBuf.toString().lines().toMutableList()
+                val markerIdx = rawOutLines.indexOfLast { it.startsWith(pwdMarker) }
+                if (markerIdx >= 0) {
+                    val newPwdPath = rawOutLines[markerIdx].removePrefix(pwdMarker).trim()
+                    rawOutLines.removeAt(markerIdx)
+                    val newDir = File(newPwdPath)
+                    if (newDir.exists() && newDir.isDirectory) {
+                        currentWorkingDir = newDir
+                    }
+                }
+
+                val cleanStdout = smartTruncateOutput(rawOutLines.joinToString("\n").trim(), "stdout")
+                val cleanStderr = smartTruncateOutput(errBuf.toString().trim(), "stderr")
+
                 ShellExecutionResult(
                     exitCode = process.exitValue(),
-                    stdout = outBuf.toString().trim(),
-                    stderr = errBuf.toString().trim(),
+                    stdout = cleanStdout,
+                    stderr = cleanStderr,
                     timedOut = false
                 )
             } catch (e: Exception) {
@@ -91,6 +194,95 @@ class TerminalWorkspaceExecutor(private val context: Context) {
                 }
             }
         }
+
+    private fun smartTruncateOutput(raw: String, tag: String): String {
+        if (raw.isEmpty()) return ""
+        val lines = raw.lines()
+        if (raw.length <= 10_000 && lines.size <= 160) {
+            return raw
+        }
+
+        val logName = "cmd_${tag}_${System.currentTimeMillis()}.log"
+        val logFile = File(logsDir, logName)
+        runCatching { logFile.writeText(raw) }
+
+        val head = lines.take(55).joinToString("\n")
+        val tail = lines.takeLast(55).joinToString("\n")
+        val omitted = (lines.size - 110).coerceAtLeast(0)
+        return buildString {
+            append(head)
+            append("\n\n... [تم اختصار $omitted سطر (إجمالي ${lines.size} سطر / ${raw.length} حرف) — الناتج الكامل محفوظ في: .monolith_logs/$logName (اقرأه عبر workspace_read_file أو ابحث فيه عبر workspace_grep)] ...\n\n")
+            append(tail)
+        }
+    }
+
+    suspend fun manageBackgroundProcess(
+        action: String,
+        command: String = "",
+        processId: String = "",
+        tailLines: Int = 60
+    ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        when (action.lowercase().trim()) {
+            "start" -> {
+                if (command.isBlank()) return@withContext false to "الأمر فارغ."
+                val id = "bg_${UUID.randomUUID().toString().take(8)}"
+                val logFile = File(logsDir, "$id.log")
+                logFile.writeText("")
+                try {
+                    val pb = ProcessBuilder("sh", "-c", command)
+                    pb.directory(currentWorkingDir)
+                    buildEnvironment(pb)
+                    pb.redirectErrorStream(true)
+                    pb.redirectOutput(ProcessBuilder.Redirect.appendTo(logFile))
+                    val proc = pb.start()
+                    backgroundProcesses[id] = BackgroundProcessRecord(
+                        id = id,
+                        command = command,
+                        process = proc,
+                        logFile = logFile,
+                        startedAtMs = System.currentTimeMillis()
+                    )
+                    true to "تم تشغيل العملية في الخلفية: id=$id\nملف السجل: .monolith_logs/$id.log\nالحالة: يعمل الآن (${proc.isAlive})"
+                } catch (e: Exception) {
+                    false to "تعذر تشغيل العملية في الخلفية: ${e.message}"
+                }
+            }
+
+            "list" -> {
+                if (backgroundProcesses.isEmpty()) {
+                    return@withContext true to "لا توجد عمليات خلفية مسجلة حالياً."
+                }
+                val summary = backgroundProcesses.values.sortedByDescending { it.startedAtMs }.joinToString("\n") { rec ->
+                    val status = if (rec.process.isAlive) "يعمل (ALIVE)" else "متوقف (exit=${rec.process.exitValue()})"
+                    "• ${rec.id} | $status | السجل: ${rec.logFile.length()} B | الأمر: ${rec.command.take(70)}"
+                }
+                true to summary
+            }
+
+            "read_log" -> {
+                val rec = backgroundProcesses[processId]
+                    ?: return@withContext false to "لم أجد عملية بالمعرّف: $processId"
+                if (!rec.logFile.exists()) return@withContext true to "(ملف السجل فارغ بعد)"
+                val lines = rec.logFile.readLines()
+                val slice = lines.takeLast(tailLines.coerceIn(10, 300)).joinToString("\n")
+                true to "حالة العملية ${rec.id}: ${if (rec.process.isAlive) "يعمل" else "متوقف"}\nآخر ${minOf(lines.size, tailLines)} سطر:\n$slice"
+            }
+
+            "stop" -> {
+                val rec = backgroundProcesses[processId]
+                    ?: return@withContext false to "لم أجد عملية بالمعرّف: $processId"
+                try {
+                    rec.process.destroy()
+                    if (rec.process.isAlive) rec.process.destroyForcibly()
+                    true to "تم إيقاف العملية الخلفية $processId بنجاح."
+                } catch (e: Exception) {
+                    false to "خطأ أثناء الإيقاف: ${e.message}"
+                }
+            }
+
+            else -> false to "إجراء غير مدعوم ($action). استخدم: start, list, read_log, stop."
+        }
+    }
 
     fun resolveWorkspaceFile(relativePath: String): File? {
         val clean = relativePath.trim().trimStart('/')
@@ -139,8 +331,12 @@ class TerminalWorkspaceExecutor(private val context: Context) {
         val dir = resolveWorkspaceFile(subDir) ?: return emptyList()
         if (!dir.exists() || !dir.isDirectory) return emptyList()
         return dir.walkTopDown()
-            .filter { it.isFile }
-            .take(150)
+            .filter { file ->
+                file.isFile &&
+                    !file.absolutePath.contains("/.monolith_vcs/") &&
+                    !file.absolutePath.contains("/.monolith_logs/")
+            }
+            .take(200)
             .toList()
     }
 
