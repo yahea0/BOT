@@ -40,6 +40,7 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -64,6 +65,9 @@ class AgentEngine(
     private val geminiClient: GeminiApiClient,
     private val voiceManager: VoiceManager,
     private val terminalExecutor: TerminalWorkspaceExecutor,
+    private val workspaceTools: WorkspaceToolExecutor,
+    private val pyodideEngine: PyodidePythonEngine,
+    private val memoryAndTaskEngine: MemoryAndTaskEngine,
     private val googleSearcher: GoogleWebViewSearcher,
     private val json: Json
 ) {
@@ -331,7 +335,7 @@ class AgentEngine(
                 }
             }
 
-            val functionDeclarations = buildToolDeclarations(bot)
+            val functionDeclarations = buildToolDeclarations(bot, includeSubAgent = true)
             val accumulatedToolLogs = mutableListOf<ToolExecutionLog>()
             val accumulatedThoughts = StringBuilder()
             val accumulatedSources = mutableListOf<GroundingSource>()
@@ -342,8 +346,9 @@ class AgentEngine(
             var finalAnswerText = ""
             var lastRawParts = "[]"
 
-            val maxAgentSteps = if (bot.phoneControlEnabled) 2500 else 60
+            val maxAgentSteps = if (bot.phoneControlEnabled) 2500 else 90
             var emptyAfterToolsNudges = 0
+            val staticSystemPrompt = buildDynamicSystemInstruction(bot)
 
             for (step in 1..maxAgentSteps) {
                 updateLiveStatus(
@@ -359,7 +364,8 @@ class AgentEngine(
                     contents = compactedContents,
                     functionDeclarations = functionDeclarations,
                     priorThoughts = priorThoughts,
-                    alreadyWrittenAnswer = ""
+                    alreadyWrittenAnswer = "",
+                    systemInstructionText = staticSystemPrompt
                 )
 
                 if (!usedModelId.equals(activeModelId, ignoreCase = true)) {
@@ -409,7 +415,8 @@ class AgentEngine(
                         baseContents = compactedContents,
                         firstTurn = turn,
                         accumulatedThoughts = accumulatedThoughts,
-                        accumulatedSources = accumulatedSources
+                        accumulatedSources = accumulatedSources,
+                        systemInstructionText = staticSystemPrompt
                     )
                     break
                 }
@@ -421,7 +428,7 @@ class AgentEngine(
                 })
 
                 val responseParts = mutableListOf<JsonObject>()
-                var pendingVisualCaptureB64: String? = null
+                val pendingInlineMedia = mutableListOf<Pair<String, String>>()
 
                 for (call in turn.functionCalls) {
                     val actionDesc = describeToolAction(call.name)
@@ -442,8 +449,8 @@ class AgentEngine(
                     accumulatedToolLogs.add(logEntry)
                     _state.value = _state.value.copy(liveToolLogs = accumulatedToolLogs.toList())
 
-                    if (execResult.freshScreenBase64 != null) {
-                        pendingVisualCaptureB64 = execResult.freshScreenBase64
+                    if (execResult.extraInlineMedia.isNotEmpty()) {
+                        pendingInlineMedia.addAll(execResult.extraInlineMedia)
                     }
 
                     responseParts.add(buildJsonObject {
@@ -460,11 +467,11 @@ class AgentEngine(
                     })
                 }
 
-                if (pendingVisualCaptureB64 != null) {
+                pendingInlineMedia.take(4).forEach { (mime, b64) ->
                     responseParts.add(buildJsonObject {
                         put("inlineData", buildJsonObject {
-                            put("mimeType", "image/webp")
-                            put("data", pendingVisualCaptureB64)
+                            put("mimeType", mime)
+                            put("data", b64)
                         })
                     })
                 }
@@ -560,14 +567,16 @@ class AgentEngine(
         contents: JsonArray,
         functionDeclarations: JsonArray?,
         priorThoughts: String,
-        alreadyWrittenAnswer: String
+        alreadyWrittenAnswer: String,
+        systemInstructionText: String
     ): Pair<GeminiGenerationResult, String> {
         val primaryRes = executeSingleModelWithNetworkRetry(
             bot = bot,
             contents = contents,
             functionDeclarations = functionDeclarations,
             priorThoughts = priorThoughts,
-            alreadyWrittenAnswer = alreadyWrittenAnswer
+            alreadyWrittenAnswer = alreadyWrittenAnswer,
+            systemInstructionText = systemInstructionText
         )
 
         if (primaryRes.isSuccess) {
@@ -586,6 +595,7 @@ class AgentEngine(
                     functionDeclarations = functionDeclarations,
                     priorThoughts = priorThoughts,
                     alreadyWrittenAnswer = alreadyWrittenAnswer,
+                    systemInstructionText = systemInstructionText,
                     maxTransientNetRetries = 1
                 )
                 if (altRes.isSuccess) {
@@ -603,7 +613,9 @@ class AgentEngine(
         functionDeclarations: JsonArray?,
         priorThoughts: String,
         alreadyWrittenAnswer: String,
-        maxTransientNetRetries: Int = 2
+        systemInstructionText: String,
+        maxTransientNetRetries: Int = 2,
+        emitToMainLiveUi: Boolean = true
     ): Result<GeminiGenerationResult> {
         var lastErr: Throwable? = null
         for (netTry in 0..maxTransientNetRetries) {
@@ -612,23 +624,25 @@ class AgentEngine(
                 contents = contents,
                 functionDeclarations = functionDeclarations,
                 enableNativeSearch = bot.webSearchEnabled,
-                systemInstructionText = buildDynamicSystemInstruction(bot),
+                systemInstructionText = systemInstructionText,
                 onStatusUpdate = { statusMsg -> updateLiveStatus(statusMsg) }
             ) { liveStepThoughts, liveStepAnswer ->
-                val combinedThoughts = if (priorThoughts.isNotEmpty() && liveStepThoughts.isNotEmpty()) {
-                    "$priorThoughts\n\n$liveStepThoughts"
-                } else {
-                    priorThoughts.ifEmpty { liveStepThoughts }
+                if (emitToMainLiveUi) {
+                    val combinedThoughts = if (priorThoughts.isNotEmpty() && liveStepThoughts.isNotEmpty()) {
+                        "$priorThoughts\n\n$liveStepThoughts"
+                    } else {
+                        priorThoughts.ifEmpty { liveStepThoughts }
+                    }
+                    val combinedAns = if (alreadyWrittenAnswer.isNotEmpty()) {
+                        "$alreadyWrittenAnswer$liveStepAnswer"
+                    } else {
+                        liveStepAnswer
+                    }
+                    _state.value = _state.value.copy(
+                        liveThoughtsText = combinedThoughts,
+                        liveAnswerText = combinedAns
+                    )
                 }
-                val combinedAns = if (alreadyWrittenAnswer.isNotEmpty()) {
-                    "$alreadyWrittenAnswer$liveStepAnswer"
-                } else {
-                    liveStepAnswer
-                }
-                _state.value = _state.value.copy(
-                    liveThoughtsText = combinedThoughts,
-                    liveAnswerText = combinedAns
-                )
             }
 
             if (res.isSuccess) return res
@@ -720,7 +734,8 @@ class AgentEngine(
         baseContents: JsonArray,
         firstTurn: GeminiGenerationResult,
         accumulatedThoughts: StringBuilder,
-        accumulatedSources: MutableList<GroundingSource>
+        accumulatedSources: MutableList<GroundingSource>,
+        systemInstructionText: String
     ): String {
         val stitched = StringBuilder(firstTurn.text)
         var currentTurn = firstTurn
@@ -731,7 +746,7 @@ class AgentEngine(
             val needsContinuation = reason == "MAX_TOKENS" || reason == "INCOMPLETE_STREAM"
             if (!needsContinuation || stitched.isBlank()) break
 
-            updateLiveStatus("متابعة كتابة الرد الطويل (${contIdx})...")
+            updateLiveStatus("متابعة كتابة الرد الطويل ($contIdx)...")
             val tailSnippet = stitched.toString().takeLast(160)
 
             workingContents.add(buildJsonObject {
@@ -758,6 +773,7 @@ class AgentEngine(
                 functionDeclarations = null,
                 priorThoughts = accumulatedThoughts.toString(),
                 alreadyWrittenAnswer = stitched.toString(),
+                systemInstructionText = systemInstructionText,
                 maxTransientNetRetries = 1
             ).getOrNull() ?: break
 
@@ -813,9 +829,9 @@ class AgentEngine(
                 if (role == "user" && parts != null && parts.any { it.jsonObject["inlineData"] != null }) {
                     val filteredParts = parts.map { part ->
                         val pObj = part.jsonObject
-                        val inlineMime = pObj["inlineData"]?.jsonObject?.get("mimeType")?.jsonPrimitive?.content
-                        if (inlineMime == "image/webp") {
-                            buildJsonObject { put("text", "[لقطة شاشة سابقة تم تحليلها]") }
+                        val inlineMime = pObj["inlineData"]?.jsonObject?.get("mimeType")?.jsonPrimitive?.content.orEmpty()
+                        if (inlineMime.startsWith("image/") || inlineMime.startsWith("audio/")) {
+                            buildJsonObject { put("text", "[وسائط سابقة تم فحصها]") }
                         } else {
                             part
                         }
@@ -836,7 +852,7 @@ class AgentEngine(
         val success: Boolean,
         val summary: String,
         val outputForModel: String,
-        val freshScreenBase64: String? = null
+        val extraInlineMedia: List<Pair<String, String>> = emptyList()
     )
 
     private suspend fun executeSingleTool(
@@ -857,7 +873,12 @@ class AgentEngine(
                     enc
                 }
                 val tree = acc.dumpScreenHierarchyText()
-                ToolExecOutput(true, "رؤية الشاشة الحالية", tree, b64)
+                ToolExecOutput(
+                    true,
+                    "رؤية الشاشة الحالية",
+                    tree,
+                    listOfNotNull(b64?.let { "image/webp" to it })
+                )
             }
 
             "tap_coordinates" -> {
@@ -867,7 +888,7 @@ class AgentEngine(
                 val ok = acc.tap(x, y)
                 delay(240L)
                 val (b64, tree) = grabAfterAction(acc)
-                ToolExecOutput(ok, "نقر على (${x.toInt()}, ${y.toInt()})", "نتيجة النقر: $ok\n$tree", b64)
+                ToolExecOutput(ok, "نقر على (${x.toInt()}, ${y.toInt()})", "نتيجة النقر: $ok\n$tree", listOfNotNull(b64?.let { "image/webp" to it }))
             }
 
             "tap_normalized" -> {
@@ -881,7 +902,7 @@ class AgentEngine(
                     ok,
                     "نقر دقيق على (${realPt.first}, ${realPt.second})",
                     "نتيجة النقر عند (${realPt.first}, ${realPt.second}): $ok\n$tree",
-                    b64
+                    listOfNotNull(b64?.let { "image/webp" to it })
                 )
             }
 
@@ -892,7 +913,7 @@ class AgentEngine(
                 val ok = acc.doubleTap(x, y)
                 delay(240L)
                 val (b64, tree) = grabAfterAction(acc)
-                ToolExecOutput(ok, "نقر مزدوج (${x.toInt()}, ${y.toInt()})", "النتيجة: $ok\n$tree", b64)
+                ToolExecOutput(ok, "نقر مزدوج (${x.toInt()}, ${y.toInt()})", "النتيجة: $ok\n$tree", listOfNotNull(b64?.let { "image/webp" to it }))
             }
 
             "long_press" -> {
@@ -902,7 +923,7 @@ class AgentEngine(
                 val ok = acc.longPress(x, y)
                 delay(240L)
                 val (b64, tree) = grabAfterAction(acc)
-                ToolExecOutput(ok, "ضغط مطول (${x.toInt()}, ${y.toInt()})", "النتيجة: $ok\n$tree", b64)
+                ToolExecOutput(ok, "ضغط مطول (${x.toInt()}, ${y.toInt()})", "النتيجة: $ok\n$tree", listOfNotNull(b64?.let { "image/webp" to it }))
             }
 
             "swipe_screen" -> {
@@ -915,7 +936,7 @@ class AgentEngine(
                 val ok = acc.swipe(sx, sy, ex, ey, dur)
                 delay(220L)
                 val (b64, tree) = grabAfterAction(acc)
-                ToolExecOutput(ok, "سحب الشاشة", "نتيجة السحب: $ok\n$tree", b64)
+                ToolExecOutput(ok, "سحب الشاشة", "نتيجة السحب: $ok\n$tree", listOfNotNull(b64?.let { "image/webp" to it }))
             }
 
             "click_by_text" -> {
@@ -924,7 +945,12 @@ class AgentEngine(
                 val resMsg = acc.clickByText(text)
                 delay(240L)
                 val (b64, tree) = grabAfterAction(acc)
-                ToolExecOutput(resMsg.contains("نجاح") || resMsg.contains("الإحداثيات"), "نقر على: $text", "$resMsg\n$tree", b64)
+                ToolExecOutput(
+                    resMsg.contains("نجاح") || resMsg.contains("الإحداثيات"),
+                    "نقر على: $text",
+                    "$resMsg\n$tree",
+                    listOfNotNull(b64?.let { "image/webp" to it })
+                )
             }
 
             "input_text" -> {
@@ -935,7 +961,7 @@ class AgentEngine(
                 val resMsg = acc.inputText(text, replace, submit)
                 delay(220L)
                 val (b64, tree) = grabAfterAction(acc)
-                ToolExecOutput(resMsg.contains("بنجاح"), "كتابة نص", "$resMsg\n$tree", b64)
+                ToolExecOutput(resMsg.contains("بنجاح"), "كتابة نص", "$resMsg\n$tree", listOfNotNull(b64?.let { "image/webp" to it }))
             }
 
             "scroll_screen" -> {
@@ -944,7 +970,7 @@ class AgentEngine(
                 val ok = acc.scrollDirection(dir)
                 delay(220L)
                 val (b64, tree) = grabAfterAction(acc)
-                ToolExecOutput(ok, "تمرير للـ $dir", "النتيجة: $ok\n$tree", b64)
+                ToolExecOutput(ok, "تمرير للـ $dir", "النتيجة: $ok\n$tree", listOfNotNull(b64?.let { "image/webp" to it }))
             }
 
             "open_app" -> {
@@ -953,7 +979,7 @@ class AgentEngine(
                 val resMsg = acc.openAppByName(appName)
                 delay(680L)
                 val (b64, tree) = grabAfterAction(acc)
-                ToolExecOutput(!resMsg.startsWith("لم أجد"), "فتح تطبيق: $appName", "$resMsg\n$tree", b64)
+                ToolExecOutput(!resMsg.startsWith("لم أجد"), "فتح تطبيق: $appName", "$resMsg\n$tree", listOfNotNull(b64?.let { "image/webp" to it }))
             }
 
             "list_installed_apps" -> {
@@ -974,22 +1000,65 @@ class AgentEngine(
                 val ok = acc.executeGlobalActionName(action)
                 delay(240L)
                 val (b64, tree) = grabAfterAction(acc)
-                ToolExecOutput(ok, "أمر النظام: $action", "النتيجة: $ok\n$tree", b64)
+                ToolExecOutput(ok, "أمر النظام: $action", "النتيجة: $ok\n$tree", listOfNotNull(b64?.let { "image/webp" to it }))
             }
 
             "wait_seconds" -> {
                 val sec = (args["seconds"]?.jsonPrimitive?.intOrNull ?: 2).coerceIn(1, 20)
                 delay(sec * 1000L)
                 val (b64, tree) = if (acc != null) grabAfterAction(acc) else null to ""
-                ToolExecOutput(true, "انتظار $sec ثانية", tree.ifEmpty { "انتهى الانتظار" }, b64)
+                ToolExecOutput(true, "انتظار $sec ثانية", tree.ifEmpty { "انتهى الانتظار" }, listOfNotNull(b64?.let { "image/webp" to it }))
+            }
+
+            "clipboard_get" -> {
+                val (ok, out) = BotAccessibilityService.getClipboardText(context)
+                ToolExecOutput(ok, "قراءة الحافظة", out)
+            }
+
+            "clipboard_set" -> {
+                val text = args["text"]?.jsonPrimitive?.content.orEmpty()
+                val (ok, out) = BotAccessibilityService.setClipboardText(context, text)
+                ToolExecOutput(ok, "نسخ إلى الحافظة", out)
+            }
+
+            "launch_intent" -> {
+                val actionType = args["action_type"]?.jsonPrimitive?.content ?: "url"
+                val target = args["target"]?.jsonPrimitive?.content.orEmpty()
+                val extraText = args["extra_text"]?.jsonPrimitive?.content.orEmpty()
+                val (ok, out) = BotAccessibilityService.launchSystemIntent(context, actionType, target, extraText)
+                delay(550L)
+                val (b64, tree) = if (acc != null) grabAfterAction(acc) else null to ""
+                ToolExecOutput(ok, "Intent: $target", "$out\n$tree", listOfNotNull(b64?.let { "image/webp" to it }))
+            }
+
+            "get_notifications" -> {
+                if (!BotAccessibilityService.isRunning.value) {
+                    return noAccessibilityError()
+                }
+                val limit = args["limit"]?.jsonPrimitive?.intOrNull ?: 20
+                val pkgFilter = args["package_filter"]?.jsonPrimitive?.content.orEmpty()
+                val clearAfter = args["clear_after"]?.jsonPrimitive?.booleanOrNull ?: false
+                val items = BotAccessibilityService.getCapturedNotifications(limit, pkgFilter)
+                if (clearAfter) BotAccessibilityService.clearCapturedNotifications()
+                val textOut = if (items.isEmpty()) {
+                    "لا توجد إشعارات مسجلة حتى الآن."
+                } else {
+                    items.joinToString("\n\n") { n ->
+                        val t = FileUtils.formatDateTime(n.timestampMs)
+                        "[${n.packageName} • $t]\n${n.title}\n${n.text}".trim()
+                    }
+                }
+                ToolExecOutput(true, "قراءة الإشعارات (${items.size})", textOut)
             }
 
             "run_terminal_command" -> {
                 val cmd = args["command"]?.jsonPrimitive?.content.orEmpty()
-                val timeoutSec = args["timeout_seconds"]?.jsonPrimitive?.intOrNull ?: 20
+                val timeoutSec = args["timeout_seconds"]?.jsonPrimitive?.intOrNull ?: 25
+                val resetSession = args["reset_session"]?.jsonPrimitive?.booleanOrNull ?: false
+                if (resetSession) terminalExecutor.resetShellSession()
                 val res = terminalExecutor.runShellCommand(cmd, timeoutSec)
                 val outputStr = buildString {
-                    append("ExitCode: ${res.exitCode}\n")
+                    append("CWD: ${terminalExecutor.getCurrentWorkingDirPath()} | ExitCode: ${res.exitCode}\n")
                     if (res.stdout.isNotBlank()) append("STDOUT:\n${res.stdout}\n")
                     if (res.stderr.isNotBlank()) append("STDERR:\n${res.stderr}\n")
                 }.trim()
@@ -1000,12 +1069,78 @@ class AgentEngine(
                 )
             }
 
+            "run_terminal_background" -> {
+                val action = args["action"]?.jsonPrimitive?.content.orEmpty()
+                val cmd = args["command"]?.jsonPrimitive?.content.orEmpty()
+                val procId = args["process_id"]?.jsonPrimitive?.content.orEmpty()
+                val tailLines = args["tail_lines"]?.jsonPrimitive?.intOrNull ?: 60
+                val (ok, out) = terminalExecutor.manageBackgroundProcess(action, cmd, procId, tailLines)
+                ToolExecOutput(ok, "عملية خلفية: $action", out)
+            }
+
+            "run_python" -> {
+                val code = args["code"]?.jsonPrimitive?.content.orEmpty()
+                val pkgs = args["packages"]?.jsonArray?.mapNotNull { it.jsonPrimitive.content }.orEmpty()
+                val resetSession = args["reset_session"]?.jsonPrimitive?.booleanOrNull ?: false
+                val timeoutSec = args["timeout_seconds"]?.jsonPrimitive?.intOrNull ?: 60
+                val res = pyodideEngine.executePython(
+                    code = code,
+                    packages = pkgs,
+                    workspaceRoot = terminalExecutor.workspaceRoot,
+                    resetSession = resetSession,
+                    timeoutSeconds = timeoutSec
+                )
+                ToolExecOutput(
+                    res.success,
+                    if (res.success) "تنفيذ Python 3" else "خطأ Python",
+                    res.output,
+                    res.generatedImages
+                )
+            }
+
             "run_javascript_eval" -> {
                 val code = args["code"]?.jsonPrimitive?.content.orEmpty()
-                val res = googleSearcher.executeJavaScript(code)
+                val res = googleSearcher.executeJavaScript(code, terminalExecutor.workspaceRoot)
                 res.fold(
                     onSuccess = { out -> ToolExecOutput(true, "تنفيذ كود JavaScript", out) },
                     onFailure = { err -> ToolExecOutput(false, "خطأ في تنفيذ JS", err.message ?: "خطأ") }
+                )
+            }
+
+            "run_typescript_check" -> {
+                val entryOrCode = args["entry_or_code"]?.jsonPrimitive?.content.orEmpty()
+                val emitJs = args["emit_js"]?.jsonPrimitive?.booleanOrNull ?: false
+                val cachedTs = File(workspaceTools.toolsDir(), "runtime/typescript.js")
+                val (ok, report) = googleSearcher.runTypeScriptCheck(
+                    entryFileOrCode = entryOrCode,
+                    workspaceRoot = terminalExecutor.workspaceRoot,
+                    cachedTsFile = cachedTs,
+                    emitJs = emitJs
+                )
+                ToolExecOutput(ok, "فحص TypeScript", report)
+            }
+
+            "webview_test_render" -> {
+                val relPath = args["relative_path"]?.jsonPrimitive?.content
+                val htmlContent = args["html_content"]?.jsonPrimitive?.content
+                val testScript = args["test_script"]?.jsonPrimitive?.content
+                val waitMs = args["wait_ms"]?.jsonPrimitive?.longOrNull ?: 1800L
+                val vw = args["viewport_width"]?.jsonPrimitive?.intOrNull ?: 720
+                val vh = args["viewport_height"]?.jsonPrimitive?.intOrNull ?: 1280
+                val (ok, report, shotB64) = googleSearcher.renderAndTestHtmlInWebView(
+                    htmlContent = htmlContent,
+                    relativeFilePath = relPath,
+                    workspaceRoot = terminalExecutor.workspaceRoot,
+                    waitMs = waitMs,
+                    testScript = testScript,
+                    viewportWidth = vw,
+                    viewportHeight = vh
+                )
+                ToolExecOutput(
+                    ok,
+                    "اختبار تصيير WebView (${relPath ?: "HTML"})",
+                    report,
+                    listOfNotNull(shotB64?.let { "image/webp" to it })
                 )
             }
 
@@ -1024,6 +1159,21 @@ class AgentEngine(
                 )
             }
 
+            "workspace_patch_file" -> {
+                val path = args["path"]?.jsonPrimitive?.content.orEmpty()
+                val editsList = args["edits"]?.jsonArray?.mapNotNull { el ->
+                    val o = el.jsonObject
+                    val oldT = o["old_text"]?.jsonPrimitive?.content
+                    val newT = o["new_text"]?.jsonPrimitive?.content
+                    if (oldT != null && newT != null) oldT to newT else null
+                }.orEmpty()
+                val startLine = args["start_line"]?.jsonPrimitive?.intOrNull
+                val endLine = args["end_line"]?.jsonPrimitive?.intOrNull
+                val replacement = args["replacement"]?.jsonPrimitive?.content
+                val (ok, out) = workspaceTools.patchFile(path, editsList, startLine, endLine, replacement)
+                ToolExecOutput(ok, "تعديل دقيق: $path", out)
+            }
+
             "workspace_read_file" -> {
                 val path = args["path"]?.jsonPrimitive?.content.orEmpty()
                 val startLine = args["start_line"]?.jsonPrimitive?.intOrNull ?: 1
@@ -1033,6 +1183,32 @@ class AgentEngine(
                     onSuccess = { content -> ToolExecOutput(true, "قراءة ملف: $path", content) },
                     onFailure = { err -> ToolExecOutput(false, "فشل قراءة الملف", err.message ?: "خطأ") }
                 )
+            }
+
+            "workspace_grep" -> {
+                val pattern = args["pattern"]?.jsonPrimitive?.content.orEmpty()
+                val subDir = args["sub_dir"]?.jsonPrimitive?.content.orEmpty()
+                val glob = args["file_glob"]?.jsonPrimitive?.content.orEmpty()
+                val caseSensitive = args["case_sensitive"]?.jsonPrimitive?.booleanOrNull ?: false
+                val ctxLines = args["context_lines"]?.jsonPrimitive?.intOrNull ?: 1
+                val maxRes = args["max_results"]?.jsonPrimitive?.intOrNull ?: 80
+                val (ok, out) = workspaceTools.grepWorkspace(pattern, subDir, glob, caseSensitive, ctxLines, maxRes)
+                ToolExecOutput(ok, "بحث Grep: $pattern", out)
+            }
+
+            "workspace_tree" -> {
+                val subDir = args["sub_dir"]?.jsonPrimitive?.content.orEmpty()
+                val maxDepth = args["max_depth"]?.jsonPrimitive?.intOrNull ?: 5
+                val (ok, out) = workspaceTools.getWorkspaceTree(subDir, maxDepth)
+                ToolExecOutput(ok, "شجرة ملفات المشروع", out)
+            }
+
+            "workspace_manage" -> {
+                val action = args["action"]?.jsonPrimitive?.content.orEmpty()
+                val path = args["path"]?.jsonPrimitive?.content.orEmpty()
+                val destPath = args["dest_path"]?.jsonPrimitive?.content.orEmpty()
+                val (ok, out) = workspaceTools.manageWorkspaceFiles(action, path, destPath)
+                ToolExecOutput(ok, "إدارة ملفات ($action): $path", out)
             }
 
             "workspace_list_files" -> {
@@ -1048,9 +1224,9 @@ class AgentEngine(
 
             "workspace_send_file_to_chat" -> {
                 val path = args["path"]?.jsonPrimitive?.content.orEmpty()
-                val srcFile = terminalExecutor.resolveWorkspaceFile(path)
+                val srcFile = workspaceTools.resolveReadableExternalOrWorkspace(path)
                 if (srcFile == null || !srcFile.exists() || !srcFile.isFile) {
-                    ToolExecOutput(false, "ملف غير موجود", "لم أجد الملف $path في مساحة العمل.")
+                    ToolExecOutput(false, "ملف غير موجود", "لم أجد الملف $path.")
                 } else {
                     val id = UUID.randomUUID().toString()
                     val destFile = File(FileUtils.attachmentsDir(context), "${id}_${srcFile.name}")
@@ -1070,10 +1246,105 @@ class AgentEngine(
                 }
             }
 
+            "workspace_snapshot_diff" -> {
+                val action = args["action"]?.jsonPrimitive?.content.orEmpty()
+                val message = args["message"]?.jsonPrimitive?.content.orEmpty()
+                val snapId = args["snapshot_id"]?.jsonPrimitive?.content.orEmpty()
+                val (ok, out) = workspaceTools.snapshotVersionControl(action, message, snapId)
+                ToolExecOutput(ok, "إصدارات المشروع ($action)", out)
+            }
+
+            "sqlite_query" -> {
+                val dbPath = args["db_path"]?.jsonPrimitive?.content.orEmpty()
+                val sql = args["sql"]?.jsonPrimitive?.content.orEmpty()
+                val (ok, out) = workspaceTools.querySqlite(dbPath, sql)
+                ToolExecOutput(ok, "SQLite: $dbPath", out)
+            }
+
+            "json_query" -> {
+                val target = args["target_or_raw"]?.jsonPrimitive?.content.orEmpty()
+                val expr = args["expression"]?.jsonPrimitive?.content ?: "."
+                val (ok, out) = workspaceTools.queryJson(target, expr)
+                ToolExecOutput(ok, "استعلام JSON", out)
+            }
+
+            "parse_document" -> {
+                val path = args["path"]?.jsonPrimitive?.content.orEmpty()
+                val pStart = args["page_start"]?.jsonPrimitive?.intOrNull ?: 1
+                val pEnd = args["page_end"]?.jsonPrimitive?.intOrNull ?: 3
+                val renderPdf = args["render_pdf_pages"]?.jsonPrimitive?.booleanOrNull ?: true
+                val (ok, textOut, images) = workspaceTools.parseDocument(path, pStart, pEnd, renderPdf)
+                ToolExecOutput(ok, "تحليل مستند: $path", textOut, images)
+            }
+
+            "github_tool" -> {
+                val action = args["action"]?.jsonPrimitive?.content.orEmpty()
+                val owner = args["owner"]?.jsonPrimitive?.content.orEmpty()
+                val repo = args["repo"]?.jsonPrimitive?.content.orEmpty()
+                val path = args["path"]?.jsonPrimitive?.content.orEmpty()
+                val query = args["query"]?.jsonPrimitive?.content.orEmpty()
+                val ref = args["ref"]?.jsonPrimitive?.content.orEmpty()
+                val content = args["content"]?.jsonPrimitive?.content.orEmpty()
+                val commitMsg = args["commit_message"]?.jsonPrimitive?.content.orEmpty()
+                val token = args["token"]?.jsonPrimitive?.content.orEmpty()
+                val (ok, out) = workspaceTools.githubApiAction(action, owner, repo, path, query, ref, content, commitMsg, token)
+                ToolExecOutput(ok, "GitHub: $action", out)
+            }
+
+            "setup_dev_tools" -> {
+                val action = args["action"]?.jsonPrimitive?.content ?: "inspect"
+                val (ok, out) = workspaceTools.setupAndInspectToolchain(action)
+                ToolExecOutput(ok, "تجهيز الأدوات: $action", out)
+            }
+
             "plan_task_steps" -> {
                 val goal = args["goal"]?.jsonPrimitive?.content.orEmpty()
-                val steps = args["steps"]?.jsonArray?.joinToString("\n") { "• ${it.jsonPrimitive.content}" }.orEmpty()
-                ToolExecOutput(true, "تخطيط المهمة: ${goal.take(40)}", "تم تسجيل الخطة الهندسية:\n$steps")
+                val steps = args["steps"]?.jsonArray?.mapNotNull { it.jsonPrimitive.content }.orEmpty()
+                val (ok, out) = memoryAndTaskEngine.handleTaskTracker("create", bot.id, goal, steps)
+                ToolExecOutput(ok, "تخطيط المهمة: ${goal.take(40)}", out)
+            }
+
+            "task_tracker" -> {
+                val action = args["action"]?.jsonPrimitive?.content ?: "get_status"
+                val goal = args["goal"]?.jsonPrimitive?.content.orEmpty()
+                val steps = args["steps"]?.jsonArray?.mapNotNull { it.jsonPrimitive.content }.orEmpty()
+                val stepIndex = args["step_index"]?.jsonPrimitive?.intOrNull
+                val status = args["status"]?.jsonPrimitive?.content.orEmpty()
+                val notes = args["notes"]?.jsonPrimitive?.content.orEmpty()
+                val (ok, out) = memoryAndTaskEngine.handleTaskTracker(action, bot.id, goal, steps, stepIndex, status, notes)
+                ToolExecOutput(ok, "تتبع الخطة ($action)", out)
+            }
+
+            "memory_save" -> {
+                val title = args["title"]?.jsonPrimitive?.content.orEmpty()
+                val content = args["content"]?.jsonPrimitive?.content.orEmpty()
+                val category = args["category"]?.jsonPrimitive?.content ?: "fact"
+                val tags = args["tags"]?.jsonPrimitive?.content.orEmpty()
+                val importance = args["importance"]?.jsonPrimitive?.intOrNull ?: 5
+                val (ok, out) = memoryAndTaskEngine.saveMemory(bot.id, title, content, category, tags, importance)
+                ToolExecOutput(ok, "حفظ في الذاكرة الدائمة: $title", out)
+            }
+
+            "memory_search" -> {
+                val query = args["query"]?.jsonPrimitive?.content.orEmpty()
+                val category = args["category"]?.jsonPrimitive?.content.orEmpty()
+                val limit = args["limit"]?.jsonPrimitive?.intOrNull ?: 12
+                val (ok, out) = memoryAndTaskEngine.searchMemory(query, category, limit)
+                ToolExecOutput(ok, "بحث الذاكرة: ${query.ifBlank { "الأحدث" }}", out)
+            }
+
+            "memory_delete" -> {
+                val memId = args["memory_id"]?.jsonPrimitive?.longOrNull ?: -1L
+                val (ok, out) = memoryAndTaskEngine.deleteMemory(memId)
+                ToolExecOutput(ok, "حذف ذاكرة #$memId", out)
+            }
+
+            "spawn_subagent" -> {
+                val role = args["role"]?.jsonPrimitive?.content ?: "specialist_analyst"
+                val taskPrompt = args["task_prompt"]?.jsonPrimitive?.content.orEmpty()
+                val allowWeb = args["allow_web"]?.jsonPrimitive?.booleanOrNull ?: false
+                val modelOverride = args["model_override"]?.jsonPrimitive?.content.orEmpty()
+                runSubAgent(bot, role, taskPrompt, allowWeb, modelOverride)
             }
 
             "web_search" -> {
@@ -1082,7 +1353,7 @@ class AgentEngine(
                 res.fold(
                     onSuccess = { (ans, sources) ->
                         val srcTxt = sources.joinToString("\n") { "- ${it.title}: ${it.uri}" }
-                        ToolExecOutput(true, "بحث جوجل: $query", "$ans\n\nالمصادر:\n$srcTxt")
+                        ToolExecOutput(true, "بحث ويب: $query", "$ans\n\nالمصادر:\n$srcTxt")
                     },
                     onFailure = { err ->
                         ToolExecOutput(false, "فشل البحث", err.message ?: "خطأ")
@@ -1097,6 +1368,29 @@ class AgentEngine(
                     onSuccess = { content -> ToolExecOutput(true, "قراءة رابط ويب", content) },
                     onFailure = { err -> ToolExecOutput(false, "فشل فتح الرابط", err.message ?: "خطأ") }
                 )
+            }
+
+            "fetch_rendered_webpage" -> {
+                val url = args["url"]?.jsonPrimitive?.content.orEmpty()
+                val waitMs = args["wait_ms"]?.jsonPrimitive?.longOrNull ?: 2200L
+                val res = googleSearcher.fetchRenderedWebpage(url, waitMs)
+                res.fold(
+                    onSuccess = { content -> ToolExecOutput(true, "متصفح WebView المصيّر", content) },
+                    onFailure = { err -> ToolExecOutput(false, "فشل تصيير الصفحة", err.message ?: "خطأ") }
+                )
+            }
+
+            "inspect_image" -> {
+                val path = args["path"]?.jsonPrimitive?.content.orEmpty()
+                val (ok, info, imgPair) = memoryAndTaskEngine.inspectImageFile(path, terminalExecutor.workspaceRoot)
+                ToolExecOutput(ok, "فحص صورة بصرياً: $path", info, listOfNotNull(imgPair))
+            }
+
+            "inspect_media" -> {
+                val path = args["path"]?.jsonPrimitive?.content.orEmpty()
+                val frames = args["frame_count"]?.jsonPrimitive?.intOrNull ?: 3
+                val (ok, info, mediaList) = memoryAndTaskEngine.inspectMediaFile(path, terminalExecutor.workspaceRoot, frames)
+                ToolExecOutput(ok, "فحص وسائط: $path", info, mediaList)
             }
 
             "create_and_send_file" -> {
@@ -1187,6 +1481,124 @@ class AgentEngine(
         }
     }
 
+    private suspend fun runSubAgent(
+        parentBot: BotEntity,
+        role: String,
+        taskPrompt: String,
+        allowWeb: Boolean,
+        modelOverride: String
+    ): ToolExecOutput {
+        if (taskPrompt.isBlank()) {
+            return ToolExecOutput(false, "وكيل فرعي فارغ", "يرجى تمرير task_prompt.")
+        }
+
+        val subModelId = modelOverride.trim().removePrefix("models/").ifEmpty { parentBot.modelId }
+        val subBot = parentBot.copy(
+            modelId = subModelId,
+            webSearchEnabled = allowWeb,
+            phoneControlEnabled = false,
+            codingToolsEnabled = true
+        )
+
+        val subTools = buildSubAgentTools(allowWeb)
+        val subSysPrompt = """
+            أنت وكيل فرعي متخصص (الدور: $role) تعمل بسياق معزول ونظيف لمساعدة الوكيل الرئيسي.
+            نفّذ المهمة بدقة باستخدام أدوات الفحص والقراءة والاختبار المتاحة لك، ولا تكرر المعلومات العامة، ثم أعد تقريراً هندسياً مركزاً وموثقاً بأسماء الملفات وأرقام الأسطر والنتائج.
+        """.trimIndent()
+
+        val subContents = mutableListOf<JsonElement>(
+            buildJsonObject {
+                put("role", "user")
+                put("parts", buildJsonArray {
+                    add(buildJsonObject { put("text", taskPrompt) })
+                })
+            }
+        )
+
+        val dummyAttachments = mutableListOf<AttachmentItem>()
+        for (subStep in 1..8) {
+            updateLiveStatus("الوكيل الفرعي ($role) • خطوة $subStep...")
+            val stepRes = executeSingleModelWithNetworkRetry(
+                bot = subBot,
+                contents = JsonArray(subContents),
+                functionDeclarations = subTools,
+                priorThoughts = "",
+                alreadyWrittenAnswer = "",
+                systemInstructionText = subSysPrompt,
+                maxTransientNetRetries = 1,
+                emitToMainLiveUi = false
+            )
+
+            val turn = stepRes.getOrElse { err ->
+                return ToolExecOutput(false, "فشل الوكيل الفرعي ($role)", err.message ?: "خطأ")
+            }
+
+            if (turn.functionCalls.isEmpty()) {
+                val report = turn.text.ifBlank { "أنهى الوكيل الفرعي ($role) دون مخرجات نصية." }
+                return ToolExecOutput(true, "تقرير الوكيل الفرعي ($role)", report)
+            }
+
+            val modelPartsArray = json.parseToJsonElement(turn.rawModelPartsJson).jsonArray
+            subContents.add(buildJsonObject {
+                put("role", "model")
+                put("parts", modelPartsArray)
+            })
+
+            val respParts = mutableListOf<JsonObject>()
+            val media = mutableListOf<Pair<String, String>>()
+            for (call in turn.functionCalls) {
+                val execOut = executeSingleTool(subBot, call.name, call.args, dummyAttachments)
+                media.addAll(execOut.extraInlineMedia)
+                respParts.add(buildJsonObject {
+                    put("functionResponse", buildJsonObject {
+                        put("name", call.name)
+                        if (!call.id.isNullOrBlank()) put("id", call.id)
+                        put("response", buildJsonObject {
+                            put("success", execOut.success)
+                            put("output", execOut.outputForModel)
+                        })
+                    })
+                })
+            }
+            media.take(3).forEach { (m, b) ->
+                respParts.add(buildJsonObject {
+                    put("inlineData", buildJsonObject {
+                        put("mimeType", m)
+                        put("data", b)
+                    })
+                })
+            }
+            subContents.add(buildJsonObject {
+                put("role", "user")
+                put("parts", JsonArray(respParts))
+            })
+        }
+
+        return ToolExecOutput(true, "وكيل فرعي ($role)", "استنفد الوكيل الفرعي الحد الأقصى للخطوات (8) أثناء التحليل.")
+    }
+
+    private fun buildSubAgentTools(allowWeb: Boolean): JsonArray {
+        val list = mutableListOf<JsonObject>()
+        list += toolSchema("workspace_read_file", "قراءة أسطر ملف من مساحة العمل", mapOf("path" to "STRING", "start_line" to "INTEGER", "end_line" to "INTEGER"), listOf("path"))
+        list += toolSchema("workspace_grep", "بحث regex عبر ملفات المشروع", mapOf("pattern" to "STRING", "sub_dir" to "STRING", "file_glob" to "STRING"), listOf("pattern"))
+        list += toolSchema("workspace_tree", "عرض شجرة الملفات", mapOf("sub_dir" to "STRING", "max_depth" to "INTEGER"))
+        list += toolSchema("sqlite_query", "استعلام SQL على قاعدة بيانات", mapOf("db_path" to "STRING", "sql" to "STRING"), listOf("db_path", "sql"))
+        list += toolSchema("json_query", "فحص واستعلام JSON", mapOf("target_or_raw" to "STRING", "expression" to "STRING"), listOf("target_or_raw"))
+        list += toolSchema("parse_document", "قراءة ملفات PDF/DOCX/XLSX/PPTX/ZIP", mapOf("path" to "STRING", "page_start" to "INTEGER", "page_end" to "INTEGER"), listOf("path"))
+        list += toolSchema("run_python", "تشغيل Python 3 للتحليل والاختبار", mapOf("code" to "STRING"), listOf("code"))
+        list += toolSchema("run_javascript_eval", "تشغيل JavaScript للتحليل", mapOf("code" to "STRING"), listOf("code"))
+        list += toolSchema("run_typescript_check", "فحص أخطاء TypeScript", mapOf("entry_or_code" to "STRING"), listOf("entry_or_code"))
+        list += toolSchema("webview_test_render", "اختبار صفحة HTML في WebView", mapOf("relative_path" to "STRING", "html_content" to "STRING"))
+        list += toolSchema("inspect_image", "فحص صورة بصرياً", mapOf("path" to "STRING"), listOf("path"))
+        list += toolSchema("memory_search", "بحث في الذاكرة الدائمة", mapOf("query" to "STRING"))
+        if (allowWeb) {
+            list += toolSchema("web_search", "بحث ويب", mapOf("query" to "STRING"), listOf("query"))
+            list += toolSchema("fetch_webpage", "قراءة رابط ويب", mapOf("url" to "STRING"), listOf("url"))
+            list += toolSchema("fetch_rendered_webpage", "قراءة رابط ويب بعد تصيير JS", mapOf("url" to "STRING"), listOf("url"))
+        }
+        return JsonArray(list)
+    }
+
     private suspend fun grabAfterAction(acc: BotAccessibilityService): Pair<String?, String> {
         val bmp = acc.captureScreenBitmap()
         val b64 = bmp?.let {
@@ -1230,16 +1642,17 @@ class AgentEngine(
         val dm = context.resources.displayMetrics
         return buildString {
             append(bot.systemPrompt.trim())
-            append("\n\n[بيئة التشغيل والقدرات الكاملة]")
-            append("\n• الجهاز: Realme GT Master Edition • Android 13 | دقة الشاشة: ${dm.widthPixels}x${dm.heightPixels}")
-            append("\n• التحكم بالهاتف: ${if (accActive) "نشط وجاهز (يدعم آلاف الحركات المتسلسلة، click_by_text، tap_coordinates بالدقة الأصلية، tap_normalized 0..1000)" else "غير مفعل"}")
+            append("\n\n[بيئة التشغيل والترسانة الهندسية الكاملة]")
+            append("\n• الجهاز: Realme GT Master Edition • Android 13 (arm64-v8a) | دقة الشاشة: ${dm.widthPixels}x${dm.heightPixels}")
+            append("\n• التحكم بالهاتف: ${if (accActive) "نشط وجاهز (الإيماءات، الإشعارات، الحافظة، Intent السريع)" else "غير مفعل"}")
             if (bot.codingToolsEnabled) {
-                append("\n• أدوات المطورين: الطرفية (`run_terminal_command`)، منفذ JavaScript (`run_javascript_eval`)، ومساحة عمل المشاريع (`workspace_*`)، والتخطيط (`plan_task_steps`).")
+                append("\n• ترسانة البرمجة والتحليل: الطرفية المستمرة + العمليات الخلفية (`run_terminal_command`/`run_terminal_background`)، Python 3 العلمي + NumPy/Pandas/SymPy/Matplotlib (`run_python`)، فاحص JavaScript/TypeScript (`run_javascript_eval`/`run_typescript_check`)، مختبر الويب البصري (`webview_test_render`)، تعديل الباتش الدقيق (`workspace_patch_file`)، بحث Grep/Tree/Snapshot (`workspace_grep`/`workspace_tree`/`workspace_snapshot_diff`)، GitHub API (`github_tool`)، SQLite/JSON/Documents (`sqlite_query`/`json_query`/`parse_document`).")
             }
             if (bot.webSearchEnabled) {
-                append("\n• البحث عبر الإنترنت وحساب Google: استخدم `web_search` للبحث في Google العالمي مباشرة واستخدم `fetch_webpage` لقراءة الروابط.")
+                append("\n• الويب والبحث العالمي: `web_search` متعدد المصادر، `fetch_webpage`، ومتصفح SPA المصيّر `fetch_rendered_webpage`.")
             }
-            append("\n• تنسيق الأكواد والنتائج: ضع أي كود داخل ```lang ... ``` مفصولاً عن النص، وعند إتمام أي مهمة اشرح بوضوح الخطوات المنفذة والنتائج.")
+            append("\n• الذاكرة والتنظيم: لديك ذاكرة دائمة FTS4 (`memory_save`/`memory_search`) عبر كل الجلسات، ومتتبع خطط (`task_tracker`)، ووكيل فرعي (`spawn_subagent`)، وفاحص بصري/صوتي (`inspect_image`/`inspect_media`).")
+            append("\n• قواعد العمل الاحترافي: استخدم `workspace_patch_file` عند تعديل الملفات بدلاً من إعادة كتابتها بالكامل. وعند برمجة صفحة HTML/لعبة اختبرها عبر `webview_test_render` للتحقق بصرياً ومن خلوها من أخطاء Console قبل تسليمها. ضع الأكواد دائماً داخل ```lang ... ```.")
         }
     }
 
@@ -1253,12 +1666,28 @@ class AgentEngine(
             "open_app" -> "يفتح التطبيق..."
             "list_installed_apps" -> "يفحص التطبيقات المثبتة..."
             "global_action" -> "ينفذ زر النظام..."
-            "run_terminal_command" -> "ينفذ أمراً في الطرفية..."
-            "run_javascript_eval" -> "يشغّل كود JavaScript..."
-            "workspace_write_file", "workspace_read_file", "workspace_list_files" -> "يدير ملفات المشروع..."
+            "clipboard_get", "clipboard_set" -> "يتعامل مع الحافظة..."
+            "launch_intent" -> "يشغّل رابطاً أو شاشة نظام..."
+            "get_notifications" -> "يقرأ الإشعارات..."
+            "run_terminal_command", "run_terminal_background" -> "ينفذ في الطرفية المستمرة..."
+            "run_python" -> "يشغّل محرك Python 3..."
+            "run_javascript_eval" -> "يشغّل JavaScript + MonolithFS..."
+            "run_typescript_check" -> "يفحص TypeScript..."
+            "webview_test_render" -> "يختبر الصفحة ويصوّرها في WebView..."
+            "workspace_write_file", "workspace_patch_file", "workspace_read_file", "workspace_list_files", "workspace_tree", "workspace_manage" -> "يدير ملفات المشروع..."
+            "workspace_grep" -> "يبحث داخل ملفات المشروع..."
+            "workspace_snapshot_diff" -> "يدير لقطات الإصدارات..."
             "workspace_send_file_to_chat" -> "يرسل ملف المشروع..."
-            "plan_task_steps" -> "يضع خطة التنفيذ..."
-            "web_search", "fetch_webpage" -> "يبحث ويتصفح Google..."
+            "sqlite_query" -> "يستعلم قاعدة بيانات SQLite..."
+            "json_query" -> "يستعلم بيانات JSON..."
+            "parse_document" -> "يحلل المستند (PDF/Office)..."
+            "github_tool" -> "يتصل بـ GitHub..."
+            "setup_dev_tools" -> "يفحص/يجهّز أدوات التطوير..."
+            "plan_task_steps", "task_tracker" -> "يدير خطة العمل..."
+            "memory_save", "memory_search", "memory_delete" -> "يستخدم الذاكرة الدائمة..."
+            "spawn_subagent" -> "يفوّض وكيلاً فرعياً..."
+            "web_search", "fetch_webpage", "fetch_rendered_webpage" -> "يبحث ويتصفح الويب..."
+            "inspect_image", "inspect_media" -> "يفحص الصورة/الوسائط..."
             "create_and_send_file" -> "ينشئ ويرسل ملفاً..."
             "generate_and_send_image" -> "يولّد ويرسل صورة..."
             "download_and_send_file" -> "ينزّل ويرسل ملفاً..."
@@ -1266,171 +1695,74 @@ class AgentEngine(
         }
     }
 
-    private fun buildToolDeclarations(bot: BotEntity): JsonArray {
+    private fun buildToolDeclarations(bot: BotEntity, includeSubAgent: Boolean): JsonArray {
         val list = mutableListOf<JsonObject>()
 
         if (bot.phoneControlEnabled) {
             list += toolSchema("capture_and_see_screen", "يلتقط لقطة شاشة لحظية ويقرأ عناصر الواجهة الحالية على الهاتف.")
-            list += toolSchema(
-                "tap_coordinates",
-                "ينقر بإحداثيات الشاشة الأصلية الحقيقية (x, y) بالبكسل كما تظهر في center=(x,y).",
-                props = mapOf("x" to "NUMBER", "y" to "NUMBER"),
-                required = listOf("x", "y")
-            )
-            list += toolSchema(
-                "tap_normalized",
-                "ينقر بإحداثيات نسبية من 0 إلى 1000 نسبةً لأبعاد الصورة المرئية ويتم تحويلها تلقائياً لدقة الشاشة الأصلية.",
-                props = mapOf("x" to "NUMBER", "y" to "NUMBER"),
-                required = listOf("x", "y")
-            )
-            list += toolSchema(
-                "double_tap",
-                "نقر مزدوج على إحداثيات (x, y) بالشاشة الأصلية.",
-                props = mapOf("x" to "NUMBER", "y" to "NUMBER"),
-                required = listOf("x", "y")
-            )
-            list += toolSchema(
-                "long_press",
-                "ضغط مطول على إحداثيات (x, y) بالشاشة الأصلية.",
-                props = mapOf("x" to "NUMBER", "y" to "NUMBER"),
-                required = listOf("x", "y")
-            )
-            list += toolSchema(
-                "swipe_screen",
-                "سحب أو تمرير من نقطة إلى أخرى على الشاشة الأصلية.",
-                props = mapOf(
-                    "start_x" to "NUMBER",
-                    "start_y" to "NUMBER",
-                    "end_x" to "NUMBER",
-                    "end_y" to "NUMBER",
-                    "duration_ms" to "INTEGER"
-                ),
-                required = listOf("start_x", "start_y", "end_x", "end_y")
-            )
-            list += toolSchema(
-                "click_by_text",
-                "يبحث عن عنصر يحتوي على النص أو الوصف الظاهر وينقر عليه.",
-                props = mapOf("text" to "STRING"),
-                required = listOf("text")
-            )
-            list += toolSchema(
-                "input_text",
-                "يكتب نصاً داخل حقل الإدخال المفعّل على الشاشة.",
-                props = mapOf(
-                    "text" to "STRING",
-                    "replace_existing" to "BOOLEAN",
-                    "submit_enter" to "BOOLEAN"
-                ),
-                required = listOf("text")
-            )
-            list += toolSchema(
-                "scroll_screen",
-                "يمرر الشاشة: up أو down أو left أو right.",
-                props = mapOf("direction" to "STRING"),
-                required = listOf("direction")
-            )
-            list += toolSchema(
-                "open_app",
-                "يفتح أي تطبيق مثبت على الهاتف بالاسم العربي أو الإنجليزي أو اسم الحزمة.",
-                props = mapOf("app_name" to "STRING"),
-                required = listOf("app_name")
-            )
-            list += toolSchema(
-                "list_installed_apps",
-                "يعرض قائمة التطبيقات المثبتة على الهاتف.",
-                props = mapOf("filter_query" to "STRING")
-            )
-            list += toolSchema(
-                "global_action",
-                "ينفذ أزرار النظام: back, home, recents, notifications, quick_settings.",
-                props = mapOf("action" to "STRING"),
-                required = listOf("action")
-            )
-            list += toolSchema(
-                "wait_seconds",
-                "ينتظر عدداً من الثواني ثم يعيد قراءة الشاشة.",
-                props = mapOf("seconds" to "INTEGER"),
-                required = listOf("seconds")
-            )
+            list += toolSchema("tap_coordinates", "ينقر بإحداثيات الشاشة الأصلية الحقيقية (x, y) بالبكسل.", mapOf("x" to "NUMBER", "y" to "NUMBER"), listOf("x", "y"))
+            list += toolSchema("tap_normalized", "ينقر بإحداثيات نسبية من 0 إلى 1000 ويحوّلها لدقة الشاشة الأصلية.", mapOf("x" to "NUMBER", "y" to "NUMBER"), listOf("x", "y"))
+            list += toolSchema("double_tap", "نقر مزدوج على (x, y).", mapOf("x" to "NUMBER", "y" to "NUMBER"), listOf("x", "y"))
+            list += toolSchema("long_press", "ضغط مطول على (x, y).", mapOf("x" to "NUMBER", "y" to "NUMBER"), listOf("x", "y"))
+            list += toolSchema("swipe_screen", "سحب من نقطة إلى أخرى.", mapOf("start_x" to "NUMBER", "start_y" to "NUMBER", "end_x" to "NUMBER", "end_y" to "NUMBER", "duration_ms" to "INTEGER"), listOf("start_x", "start_y", "end_x", "end_y"))
+            list += toolSchema("click_by_text", "يبحث عن عنصر بالنص أو الوصف وينقر عليه.", mapOf("text" to "STRING"), listOf("text"))
+            list += toolSchema("input_text", "يكتب نصاً داخل الحقل المفعّل.", mapOf("text" to "STRING", "replace_existing" to "BOOLEAN", "submit_enter" to "BOOLEAN"), listOf("text"))
+            list += toolSchema("scroll_screen", "يمرر الشاشة: up, down, left, right.", mapOf("direction" to "STRING"), listOf("direction"))
+            list += toolSchema("open_app", "يفتح تطبيقاً مثبتاً بالاسم أو اسم الحزمة.", mapOf("app_name" to "STRING"), listOf("app_name"))
+            list += toolSchema("list_installed_apps", "يسرد التطبيقات المثبتة.", mapOf("filter_query" to "STRING"))
+            list += toolSchema("global_action", "ينفذ أزرار النظام: back, home, recents, notifications, quick_settings.", mapOf("action" to "STRING"), listOf("action"))
+            list += toolSchema("wait_seconds", "ينتظر ثواني ثم يعيد قراءة الشاشة.", mapOf("seconds" to "INTEGER"), listOf("seconds"))
+            list += toolSchema("clipboard_get", "يقرأ النص الموجود حالياً في حافظة الهاتف.")
+            list += toolSchema("clipboard_set", "ينسخ نصاً أو كوداً مباشرة إلى حافظة الهاتف.", mapOf("text" to "STRING"), listOf("text"))
+            list += toolSchema("launch_intent", "يفتح رابطاً عميقاً (Deep Link / URI) أو شاشة إعدادات مباشرة (action_type: url|settings|dial|share_text).", mapOf("action_type" to "STRING", "target" to "STRING", "extra_text" to "STRING"), listOf("action_type", "target"))
+            list += toolSchema("get_notifications", "يقرأ أحدث الإشعارات الملتقطة على الهاتف.", mapOf("limit" to "INTEGER", "package_filter" to "STRING", "clear_after" to "BOOLEAN"))
         }
 
         if (bot.codingToolsEnabled) {
-            list += toolSchema(
-                "run_terminal_command",
-                "ينفذ أوامر Linux/Android Shell داخل مساحة عمل التطبيق ويعيد المخرجات ورمز الخروج.",
-                props = mapOf("command" to "STRING", "timeout_seconds" to "INTEGER"),
-                required = listOf("command")
-            )
-            list += toolSchema(
-                "run_javascript_eval",
-                "يشغّل كود JavaScript حقيقي في محرك V8 لاختبار الخوارزميات والرياضيات ومعالجة البيانات ويعيد المخرجات.",
-                props = mapOf("code" to "STRING"),
-                required = listOf("code")
-            )
-            list += toolSchema(
-                "workspace_write_file",
-                "ينشئ أو يعدّل ملفاً برمجياً أو مستنداً داخل مساحة عمل المشاريع.",
-                props = mapOf("path" to "STRING", "content" to "STRING", "append" to "BOOLEAN"),
-                required = listOf("path", "content")
-            )
-            list += toolSchema(
-                "workspace_read_file",
-                "يقرأ سطوراً محددة من ملف داخل مساحة عمل المشاريع.",
-                props = mapOf("path" to "STRING", "start_line" to "INTEGER", "end_line" to "INTEGER"),
-                required = listOf("path")
-            )
-            list += toolSchema(
-                "workspace_list_files",
-                "يسرد جميع الملفات الموجودة في مساحة عمل المشاريع.",
-                props = mapOf("sub_dir" to "STRING")
-            )
-            list += toolSchema(
-                "workspace_send_file_to_chat",
-                "يرسل أي ملف تم إنشاؤه في مساحة العمل مباشرة إلى المستخدم داخل المحادثة.",
-                props = mapOf("path" to "STRING"),
-                required = listOf("path")
-            )
-            list += toolSchema(
-                "plan_task_steps",
-                "يُنظّم خطة العمل متعددة الخطوات قبل تنفيذ المهام الكبيرة.",
-                props = mapOf("goal" to "STRING", "steps" to "ARRAY"),
-                required = listOf("goal", "steps")
-            )
+            list += toolSchema("run_terminal_command", "ينفذ أوامر Linux/Android Shell في جلسة مستمرة تحفظ المسار cd والمتغيرات وتقص المخرجات الضخمة تلقائياً.", mapOf("command" to "STRING", "timeout_seconds" to "INTEGER", "reset_session" to "BOOLEAN"), listOf("command"))
+            list += toolSchema("run_terminal_background", "يدير العمليات في الخلفية: start, list, read_log, stop.", mapOf("action" to "STRING", "command" to "STRING", "process_id" to "STRING", "tail_lines" to "INTEGER"), listOf("action"))
+            list += toolSchema("run_python", "يشغّل Python 3 حقيقي (Pyodide WASM) مع تحميل تلقائي لـ numpy/pandas/sympy/scipy/matplotlib ومزامنة ثنائية لـ workspace وحفظ الرسوم البيانية كصور للمراجعة.", mapOf("code" to "STRING", "packages" to "ARRAY", "reset_session" to "BOOLEAN", "timeout_seconds" to "INTEGER"), listOf("code"))
+            list += toolSchema("run_javascript_eval", "يشغّل JavaScript (async/await) مع وصول كامل لملفات workspace عبر كائن MonolithFS (readFile, writeFile, listFiles, exists, mkdir, deleteFile).", mapOf("code" to "STRING"), listOf("code"))
+            list += toolSchema("run_typescript_check", "يفحص أخطاء TypeScript ويترجمه بمترجم tsc الحقيقي على ملفات workspace أو مقطع كود.", mapOf("entry_or_code" to "STRING", "emit_js" to "BOOLEAN"), listOf("entry_or_code"))
+            list += toolSchema("webview_test_render", "يفتح صفحة HTML/CSS/JS من workspace (أو نص HTML) في WebView، يشغّلها ويجلب أخطاء Console ونتيجة test_script ولقطة شاشة فعلية للمراجعة البصرية.", mapOf("relative_path" to "STRING", "html_content" to "STRING", "test_script" to "STRING", "wait_ms" to "INTEGER", "viewport_width" to "INTEGER", "viewport_height" to "INTEGER"))
+            list += toolSchema("workspace_write_file", "يكتب أو يُنشئ ملفاً في مساحة العمل.", mapOf("path" to "STRING", "content" to "STRING", "append" to "BOOLEAN"), listOf("path", "content"))
+            list += toolSchema("workspace_patch_file", "يعدّل أجزاء محددة من ملف دون إعادة كتابته كاملاً (عبر edits={old_text,new_text} أو start_line/end_line/replacement) مع نسخة احتياطية تلقائية.", mapOf("path" to "STRING", "edits" to "PATCH_EDITS_ARRAY", "start_line" to "INTEGER", "end_line" to "INTEGER", "replacement" to "STRING"), listOf("path"))
+            list += toolSchema("workspace_read_file", "يقرأ أسطراً مرقمة من ملف في مساحة العمل.", mapOf("path" to "STRING", "start_line" to "INTEGER", "end_line" to "INTEGER"), listOf("path"))
+            list += toolSchema("workspace_grep", "يبحث بالـ Regex في كل ملفات المشروع ويعيد المسار ورقم السطر والسياق.", mapOf("pattern" to "STRING", "sub_dir" to "STRING", "file_glob" to "STRING", "case_sensitive" to "BOOLEAN", "context_lines" to "INTEGER", "max_results" to "INTEGER"), listOf("pattern"))
+            list += toolSchema("workspace_tree", "يعرض شجرة مجلدات وملفات المشروع مع الأحجام وعدد الأسطر.", mapOf("sub_dir" to "STRING", "max_depth" to "INTEGER"))
+            list += toolSchema("workspace_manage", "إدارة ملفات المشروع: mkdir, delete, move, rename, copy, zip, unzip.", mapOf("action" to "STRING", "path" to "STRING", "dest_path" to "STRING"), listOf("action", "path"))
+            list += toolSchema("workspace_list_files", "يسرد قائمة ملفات مساحة العمل.", mapOf("sub_dir" to "STRING"))
+            list += toolSchema("workspace_send_file_to_chat", "يرسل ملفاً من مساحة العمل أو الجهاز مباشرة في المحادثة.", mapOf("path" to "STRING"), listOf("path"))
+            list += toolSchema("workspace_snapshot_diff", "نظام إصدارات محلي للمشروع (commit, status, diff, log, restore).", mapOf("action" to "STRING", "message" to "STRING", "snapshot_id" to "STRING"), listOf("action"))
+            list += toolSchema("sqlite_query", "ينفذ استعلامات SQL على أي ملف قاعدة بيانات SQLite في مساحة العمل.", mapOf("db_path" to "STRING", "sql" to "STRING"), listOf("db_path", "sql"))
+            list += toolSchema("json_query", "يفحص ويستعلم مسارات JSON (مثل .items[0].name أو keys أو validate).", mapOf("target_or_raw" to "STRING", "expression" to "STRING"), listOf("target_or_raw"))
+            list += toolSchema("parse_document", "يستخرج النص والجداول (أو صفحات PDF كصور للرؤية الدقيقة) من PDF, DOCX, XLSX, PPTX, ZIP, CSV.", mapOf("path" to "STRING", "page_start" to "INTEGER", "page_end" to "INTEGER", "render_pdf_pages" to "BOOLEAN"), listOf("path"))
+            list += toolSchema("github_tool", "يتعامل مع GitHub API: search_repos, get_repo, list_tree, read_file, clone_to_workspace, list_commits, list_issues, create_or_update_file.", mapOf("action" to "STRING", "owner" to "STRING", "repo" to "STRING", "path" to "STRING", "query" to "STRING", "ref" to "STRING", "content" to "STRING", "commit_message" to "STRING", "token" to "STRING"), listOf("action"))
+            list += toolSchema("setup_dev_tools", "يفحص أو يثبّت أدوات التطوير المحلية: inspect, install_typescript, install_ecj, install_pyodide.", mapOf("action" to "STRING"), listOf("action"))
+        }
+
+        // أدوات التفكير المنظم، الذاكرة الدائمة، والوكلاء الفرعيين
+        list += toolSchema("plan_task_steps", "ينشئ خطة خطوات مرقمة في متتبع المهام.", mapOf("goal" to "STRING", "steps" to "ARRAY"), listOf("goal", "steps"))
+        list += toolSchema("task_tracker", "يدير حالة خطوات المهمة (create, update_step, get_status, clear) مع حالة: pending, in_progress, done, blocked.", mapOf("action" to "STRING", "goal" to "STRING", "steps" to "ARRAY", "step_index" to "INTEGER", "status" to "STRING", "notes" to "STRING"), listOf("action"))
+        list += toolSchema("memory_save", "يحفظ معلومة أو تفضيلاً أو تفاصيل مشروع في الذاكرة الدائمة SQLite FTS4 عبر جميع الجلسات.", mapOf("title" to "STRING", "content" to "STRING", "category" to "STRING", "tags" to "STRING", "importance" to "INTEGER"), listOf("title", "content"))
+        list += toolSchema("memory_search", "يبحث في الذاكرة الدائمة للمستخدم والمشاريع (FTS4).", mapOf("query" to "STRING", "category" to "STRING", "limit" to "INTEGER"))
+        list += toolSchema("memory_delete", "يحذف مدخلاً من الذاكرة الدائمة برقم المعرف.", mapOf("memory_id" to "INTEGER"), listOf("memory_id"))
+
+        if (includeSubAgent) {
+            list += toolSchema("spawn_subagent", "يفوّض مهمة تحليل/مراجعة أمنية/اختبار/بحث إلى وكيل فرعي بسياق نظيف يعيد خلاصة مركزة.", mapOf("role" to "STRING", "task_prompt" to "STRING", "allow_web" to "BOOLEAN", "model_override" to "STRING"), listOf("role", "task_prompt"))
         }
 
         if (bot.webSearchEnabled) {
-            list += toolSchema(
-                "web_search",
-                "يبحث في محرك بحث Google العالمي باستخدام حساب المستخدم ويعيد أحدث النتائج والروابط.",
-                props = mapOf("query" to "STRING"),
-                required = listOf("query")
-            )
-            list += toolSchema(
-                "fetch_webpage",
-                "يقرأ النص الكامل لأي صفحة أو رابط ويب.",
-                props = mapOf("url" to "STRING"),
-                required = listOf("url")
-            )
-            list += toolSchema(
-                "download_and_send_file",
-                "ينزّل ملفاً أو صورة من رابط إنترنت ويرسلها للمستخدم في المحادثة.",
-                props = mapOf("url" to "STRING", "filename" to "STRING"),
-                required = listOf("url", "filename")
-            )
+            list += toolSchema("web_search", "يبحث في الويب عبر Google ومصادر متعددة ويعيد النتائج والروابط.", mapOf("query" to "STRING"), listOf("query"))
+            list += toolSchema("fetch_webpage", "يقرأ محتوى أي رابط ويب مع تحوّل تلقائي للمتصفح المصيّر عند الحظر أو مواقع SPA.", mapOf("url" to "STRING"), listOf("url"))
+            list += toolSchema("fetch_rendered_webpage", "يفتح الرابط في متصفح WebView فعلي ويشغّل JavaScript ثم يستخرج النص الكامل والروابط.", mapOf("url" to "STRING", "wait_ms" to "INTEGER"), listOf("url"))
+            list += toolSchema("download_and_send_file", "ينزّل ملفاً أو صورة من رابط ويرسله في المحادثة.", mapOf("url" to "STRING", "filename" to "STRING"), listOf("url", "filename"))
         }
 
-        list += toolSchema(
-            "create_and_send_file",
-            "ينشئ ملفاً حقيقياً (txt, md, json, csv, html, pdf) ويرسله للمستخدم في المحادثة.",
-            props = mapOf("filename" to "STRING", "content" to "STRING", "format" to "STRING"),
-            required = listOf("filename", "content")
-        )
-        list += toolSchema(
-            "generate_and_send_image",
-            "يولّد صورة احترافية من وصف نصي ويرسلها للمستخدم في المحادثة.",
-            props = mapOf("prompt" to "STRING"),
-            required = listOf("prompt")
-        )
+        list += toolSchema("inspect_image", "يفحص أي صورة في workspace أو الهاتف بصرياً بدقة عالية.", mapOf("path" to "STRING"), listOf("path"))
+        list += toolSchema("inspect_media", "يحلل الصوت (ويفرّغه) أو يستخرج إطارات الفيديو للمراجعة البصرية.", mapOf("path" to "STRING", "frame_count" to "INTEGER"), listOf("path"))
+        list += toolSchema("create_and_send_file", "ينشئ ملفاً حقيقياً (txt, md, json, csv, html, pdf) ويرسله للمستخدم في المحادثة.", mapOf("filename" to "STRING", "content" to "STRING", "format" to "STRING"), listOf("filename", "content"))
+        list += toolSchema("generate_and_send_image", "يولّد صورة من وصف نصي ويرسلها للمستخدم.", mapOf("prompt" to "STRING"), listOf("prompt"))
 
         return JsonArray(list)
     }
@@ -1449,13 +1781,26 @@ class AgentEngine(
                     put("type", "OBJECT")
                     put("properties", buildJsonObject {
                         props.forEach { (k, typeStr) ->
-                            if (typeStr == "ARRAY") {
-                                put(k, buildJsonObject {
+                            when (typeStr) {
+                                "ARRAY" -> put(k, buildJsonObject {
                                     put("type", "ARRAY")
                                     put("items", buildJsonObject { put("type", "STRING") })
                                 })
-                            } else {
-                                put(k, buildJsonObject { put("type", typeStr) })
+                                "PATCH_EDITS_ARRAY" -> put(k, buildJsonObject {
+                                    put("type", "ARRAY")
+                                    put("items", buildJsonObject {
+                                        put("type", "OBJECT")
+                                        put("properties", buildJsonObject {
+                                            put("old_text", buildJsonObject { put("type", "STRING") })
+                                            put("new_text", buildJsonObject { put("type", "STRING") })
+                                        })
+                                        put("required", buildJsonArray {
+                                            add(JsonPrimitive("old_text"))
+                                            add(JsonPrimitive("new_text"))
+                                        })
+                                    })
+                                })
+                                else -> put(k, buildJsonObject { put("type", typeStr) })
                             }
                         }
                     })
