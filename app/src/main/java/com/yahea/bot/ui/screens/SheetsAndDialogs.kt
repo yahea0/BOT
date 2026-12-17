@@ -38,6 +38,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudDownload
@@ -45,6 +46,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
@@ -97,6 +99,7 @@ import com.yahea.bot.data.BotEntity
 import com.yahea.bot.data.GeminiModelEntity
 import com.yahea.bot.data.KeyStatus
 import com.yahea.bot.data.ModelCapabilityResolver
+import com.yahea.bot.data.TaskStepItem
 import com.yahea.bot.data.ThinkingLevelOption
 import com.yahea.bot.data.ThinkingSupportType
 import com.yahea.bot.ui.MainViewModel
@@ -105,10 +108,13 @@ import com.yahea.bot.ui.theme.GlassPrimaryButton
 import com.yahea.bot.ui.theme.GlassSecondaryButton
 import com.yahea.bot.ui.theme.MonoColors
 import com.yahea.bot.utils.FileUtils
+import kotlinx.serialization.json.Json
 import java.io.File
 import java.text.NumberFormat
 import java.util.Locale
 import kotlin.math.roundToInt
+
+private val sheetsJson = Json { ignoreUnknownKeys = true }
 
 @Composable
 private fun monoFieldColors() = OutlinedTextFieldDefaults.colors(
@@ -419,9 +425,9 @@ fun KeysAndModelsSheet(
                                 }
                                 Text(
                                     if (googleLoggedIn) {
-                                        "حالة الجلسة: حسابك الشخصي مرتبط بنجاح ✓ يستخدم المساعد متصفح Google المدمج بجلسة حسابك للبحث بلا قيود."
+                                        "حالة الجلسة: حسابك الشخصي مرتبط بنجاح ✓ يستخدم المساعد متصفح Google المدمج مع محركات البحث الاحتياطية."
                                     } else {
-                                        "سجّل الدخول بحسابك الشخصي في Google لكي يبحث المساعد عبر محرك بحث Google العالمي مباشرة باسم جلستك ودون حظر."
+                                        "سجّل الدخول بحسابك الشخصي في Google لكي يبحث المساعد عبر محرك بحث Google العالمي مباشرة باسم جلستك."
                                     },
                                     color = MonoColors.WhiteSecondary,
                                     fontSize = 12.sp
@@ -582,7 +588,13 @@ fun WorkspaceTerminalDialog(
     val files by viewModel.workspaceFiles.collectAsState()
     val termOut by viewModel.terminalOutput.collectAsState()
     val isRunning by viewModel.isRunningTerminal.collectAsState()
+    val toolchainReport by viewModel.toolchainReport.collectAsState()
+    val isInstalling by viewModel.isInstallingTool.collectAsState()
+    val memories by viewModel.memories.collectAsState()
+    val activePlan by viewModel.activeTaskPlan.collectAsState()
+
     var cmdInput by remember { mutableStateOf("") }
+    var selectedTab by remember { mutableIntStateOf(0) }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -593,14 +605,17 @@ fun WorkspaceTerminalDialog(
             padding = 14.dp,
             modifier = Modifier
                 .fillMaxWidth(0.95f)
-                .fillMaxSize(0.88f)
+                .fillMaxSize(0.90f)
         ) {
             Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Default.Terminal, null, tint = MonoColors.PureWhite, modifier = Modifier.size(20.dp))
                     Spacer(Modifier.width(8.dp))
-                    Text("الطرفية ومساحة عمل المشاريع", color = MonoColors.PureWhite, fontWeight = FontWeight.Bold, fontSize = 15.sp, modifier = Modifier.weight(1f))
-                    IconButton(onClick = { viewModel.refreshWorkspaceFiles() }) {
+                    Text("الترسانة: الطرفية، الأدوات والذاكرة", color = MonoColors.PureWhite, fontWeight = FontWeight.Bold, fontSize = 15.sp, modifier = Modifier.weight(1f))
+                    IconButton(onClick = {
+                        viewModel.refreshWorkspaceFiles()
+                        viewModel.inspectToolchain()
+                    }) {
                         Icon(Icons.Default.Refresh, "تحديث", tint = MonoColors.PureWhite)
                     }
                     IconButton(onClick = onDismiss) {
@@ -608,82 +623,246 @@ fun WorkspaceTerminalDialog(
                     }
                 }
 
-                // تنفيذ أمر طرفية مباشر
-                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedTextField(
-                            value = cmdInput,
-                            onValueChange = { cmdInput = it },
-                            label = { Text("Shell command (ls, uname -a, ...)") },
-                            singleLine = true,
-                            colors = monoFieldColors(),
-                            shape = RoundedCornerShape(14.dp),
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                    GlassContainer(
+                        brightVariant = selectedTab == 0,
+                        padding = 8.dp,
+                        onClick = { selectedTab = 0 },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("الطرفية (${files.size})", color = MonoColors.PureWhite, fontSize = 11.sp, fontWeight = FontWeight.Bold, modifier = Modifier.align(Alignment.Center))
+                    }
+                    GlassContainer(
+                        brightVariant = selectedTab == 1,
+                        padding = 8.dp,
+                        onClick = {
+                            selectedTab = 1
+                            viewModel.inspectToolchain()
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("بيئات البرمجة", color = MonoColors.PureWhite, fontSize = 11.sp, fontWeight = FontWeight.Bold, modifier = Modifier.align(Alignment.Center))
+                    }
+                    GlassContainer(
+                        brightVariant = selectedTab == 2,
+                        padding = 8.dp,
+                        onClick = { selectedTab = 2 },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("الذاكرة (${memories.size})", color = MonoColors.PureWhite, fontSize = 11.sp, fontWeight = FontWeight.Bold, modifier = Modifier.align(Alignment.Center))
+                    }
+                }
+
+                when (selectedTab) {
+                    0 -> {
+                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                OutlinedTextField(
+                                    value = cmdInput,
+                                    onValueChange = { cmdInput = it },
+                                    label = { Text("Shell (cd, ls, dalvikvm...)") },
+                                    singleLine = true,
+                                    colors = monoFieldColors(),
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier.weight(1f)
+                                )
+                                GlassPrimaryButton(
+                                    onClick = {
+                                        viewModel.runQuickTerminalCommand(cmdInput)
+                                        cmdInput = ""
+                                    },
+                                    enabled = cmdInput.isNotBlank() && !isRunning
+                                ) {
+                                    if (isRunning) {
+                                        CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp, color = MonoColors.PureBlack)
+                                    } else {
+                                        Text("Run", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                    }
+                                }
+                                GlassSecondaryButton(onClick = { viewModel.resetTerminalSession() }) {
+                                    Text("Reset", fontSize = 11.sp)
+                                }
+                            }
+
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(145.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(Color(0xF5050505))
+                                    .border(1.dp, MonoColors.BorderSoft, RoundedCornerShape(12.dp))
+                                    .verticalScroll(rememberScrollState())
+                                    .padding(10.dp)
+                            ) {
+                                Text(
+                                    text = termOut,
+                                    color = MonoColors.PureWhite,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 11.sp
+                                )
+                            }
+                        }
+
+                        Text("ملفات مساحة العمل (${files.size}):", color = MonoColors.WhiteSecondary, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+
+                        LazyColumn(
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = Modifier.weight(1f)
-                        )
-                        GlassPrimaryButton(
-                            onClick = {
-                                viewModel.runQuickTerminalCommand(cmdInput)
-                                cmdInput = ""
-                            },
-                            enabled = cmdInput.isNotBlank() && !isRunning
                         ) {
-                            if (isRunning) {
-                                CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp, color = MonoColors.PureBlack)
-                            } else {
-                                Text("Run", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                            items(files, key = { it.absolutePath }) { f ->
+                                val isHtml = f.name.endsWith(".html", true) || f.name.endsWith(".htm", true)
+                                GlassContainer(padding = 10.dp, modifier = Modifier.fillMaxWidth()) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(f.name, color = MonoColors.PureWhite, fontWeight = FontWeight.Bold, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            Text(FileUtils.formatFileSize(f.length()), color = MonoColors.WhiteMuted, fontSize = 10.sp)
+                                        }
+                                        if (isHtml) {
+                                            IconButton(onClick = {
+                                                val txt = FileUtils.readFileTextSafe(f.absolutePath)
+                                                if (txt.isNotBlank()) onPreviewHtml(f.name, txt)
+                                            }) {
+                                                Icon(Icons.Default.PlayArrow, "معاينة", tint = MonoColors.PureWhite)
+                                            }
+                                        }
+                                        IconButton(onClick = {
+                                            val txt = FileUtils.readFileTextSafe(f.absolutePath)
+                                            onViewCode(f.name, txt)
+                                        }) {
+                                            Icon(Icons.Default.Download, "عرض الكود", tint = MonoColors.PureWhite, modifier = Modifier.size(18.dp))
+                                        }
+                                        IconButton(onClick = { viewModel.deleteWorkspaceFile(f) }) {
+                                            Icon(Icons.Default.Delete, "حذف", tint = MonoColors.WhiteSecondary, modifier = Modifier.size(18.dp))
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
 
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(145.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(Color(0xF5050505))
-                            .border(1.dp, MonoColors.BorderSoft, RoundedCornerShape(12.dp))
-                            .verticalScroll(rememberScrollState())
-                            .padding(10.dp)
-                    ) {
-                        Text(
-                            text = termOut,
-                            color = MonoColors.PureWhite,
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 11.sp
-                        )
-                    }
-                }
-
-                Text("ملفات مساحة العمل (${files.size}):", color = MonoColors.WhiteSecondary, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-
-                LazyColumn(
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    items(files, key = { it.absolutePath }) { f ->
-                        val isHtml = f.name.endsWith(".html", true) || f.name.endsWith(".htm", true)
-                        GlassContainer(padding = 10.dp, modifier = Modifier.fillMaxWidth()) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(f.name, color = MonoColors.PureWhite, fontWeight = FontWeight.Bold, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    Text(FileUtils.formatFileSize(f.length()), color = MonoColors.WhiteMuted, fontSize = 10.sp)
+                    1 -> {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            GlassContainer(padding = 12.dp, modifier = Modifier.fillMaxWidth()) {
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Icon(Icons.Default.Build, null, tint = MonoColors.PureWhite, modifier = Modifier.size(17.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("الحالة الفعلية لبيئات التشغيل", color = MonoColors.PureWhite, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                    }
+                                    Text(toolchainReport, color = MonoColors.WhiteSecondary, fontSize = 12.sp, lineHeight = 18.sp)
                                 }
-                                if (isHtml) {
-                                    IconButton(onClick = {
-                                        val txt = FileUtils.readFileTextSafe(f.absolutePath)
-                                        if (txt.isNotBlank()) onPreviewHtml(f.name, txt)
-                                    }) {
-                                        Icon(Icons.Default.PlayArrow, "معاينة", tint = MonoColors.PureWhite)
+                            }
+
+                            if (isInstalling) {
+                                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(4.dp)) {
+                                    CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = MonoColors.PureWhite)
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("جاري تنزيل وتثبيت الأداة محلياً...", color = MonoColors.PureWhite, fontSize = 12.sp)
+                                }
+                            }
+
+                            GlassPrimaryButton(
+                                onClick = { viewModel.installToolchainAsset("install_pyodide") },
+                                enabled = !isInstalling,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("تنزيل نواة Python 3 (Pyodide) للعمل بلا إنترنت (~16MB)", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
+
+                            GlassSecondaryButton(
+                                onClick = { viewModel.installToolchainAsset("install_typescript") },
+                                enabled = !isInstalling,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("تنزيل مترجم TypeScript 5.6 محلياً (~9MB)", fontSize = 12.sp)
+                            }
+
+                            GlassSecondaryButton(
+                                onClick = { viewModel.installToolchainAsset("install_ecj") },
+                                enabled = !isInstalling,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("تنزيل مترجم Java (ecj.jar) للعمل مع dx.jar", fontSize = 12.sp)
+                            }
+                        }
+                    }
+
+                    else -> {
+                        LazyColumn(
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            activePlan?.let { plan ->
+                                item(key = "active-plan") {
+                                    val steps = runCatching {
+                                        sheetsJson.decodeFromString<List<TaskStepItem>>(plan.stepsJson)
+                                    }.getOrDefault(emptyList())
+                                    GlassContainer(brightVariant = true, padding = 12.dp, modifier = Modifier.fillMaxWidth()) {
+                                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                Text("خطة المهام: ${plan.goal}", color = MonoColors.PureWhite, fontWeight = FontWeight.Bold, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                                                Text(
+                                                    "مسح",
+                                                    color = MonoColors.WhiteSecondary,
+                                                    fontSize = 11.sp,
+                                                    modifier = Modifier.clickable { viewModel.clearActiveTaskPlan() }
+                                                )
+                                            }
+                                            steps.forEach { st ->
+                                                val icon = when (st.status) {
+                                                    "done" -> "[✓]"
+                                                    "in_progress" -> "[▶]"
+                                                    "blocked" -> "[!]"
+                                                    else -> "[ ]"
+                                                }
+                                                Text("${st.index}. $icon ${st.title}", color = MonoColors.WhiteSecondary, fontSize = 11.sp)
+                                            }
+                                        }
                                     }
                                 }
-                                IconButton(onClick = {
-                                    val txt = FileUtils.readFileTextSafe(f.absolutePath)
-                                    onViewCode(f.name, txt)
-                                }) {
-                                    Icon(Icons.Default.Download, "عرض الكود", tint = MonoColors.PureWhite, modifier = Modifier.size(18.dp))
+                            }
+
+                            if (memories.isEmpty()) {
+                                item(key = "empty-mem") {
+                                    GlassContainer(padding = 14.dp, modifier = Modifier.fillMaxWidth()) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Icon(Icons.Default.Psychology, null, tint = MonoColors.WhiteSecondary)
+                                            Spacer(Modifier.width(8.dp))
+                                            Text(
+                                                "الذاكرة الدائمة فارغة حالياً. يحفظ المساعد فيها مشاريعك وتفضيلاتك تلقائياً أو عند طلبك.",
+                                                color = MonoColors.WhiteSecondary,
+                                                fontSize = 12.sp
+                                            )
+                                        }
+                                    }
                                 }
-                                IconButton(onClick = { viewModel.deleteWorkspaceFile(f) }) {
-                                    Icon(Icons.Default.Delete, "حذف", tint = MonoColors.WhiteSecondary, modifier = Modifier.size(18.dp))
+                            } else {
+                                items(memories, key = { it.id }) { mem ->
+                                    GlassContainer(padding = 10.dp, modifier = Modifier.fillMaxWidth()) {
+                                        Row(verticalAlignment = Alignment.Top) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    "[#${mem.id} • ${mem.category} • ${mem.importance}/10] ${mem.title}",
+                                                    color = MonoColors.PureWhite,
+                                                    fontWeight = FontWeight.Bold,
+                                                    fontSize = 12.sp
+                                                )
+                                                Spacer(Modifier.height(3.dp))
+                                                Text(mem.content, color = MonoColors.WhiteSecondary, fontSize = 11.sp)
+                                                if (mem.tags.isNotBlank()) {
+                                                    Text("#${mem.tags}", color = MonoColors.WhiteMuted, fontSize = 10.sp)
+                                                }
+                                            }
+                                            IconButton(onClick = { viewModel.deleteMemory(mem.id) }) {
+                                                Icon(Icons.Default.Delete, "حذف", tint = MonoColors.WhiteSecondary, modifier = Modifier.size(18.dp))
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -794,6 +973,7 @@ fun BotEditorDialog(
         contextTokenLimit: Int,
         webSearchEnabled: Boolean,
         phoneControlEnabled: Boolean,
+        codingToolsEnabled: Boolean,
         liveVisionEnabled: Boolean,
         voiceRepliesEnabled: Boolean
     ) -> Unit,
@@ -812,6 +992,7 @@ fun BotEditorDialog(
     var contextTokens by remember { mutableIntStateOf(existingBot?.contextTokenLimit ?: 1_000_000) }
     var webSearch by remember { mutableStateOf(existingBot?.webSearchEnabled ?: true) }
     var phoneControl by remember { mutableStateOf(existingBot?.phoneControlEnabled ?: true) }
+    var codingTools by remember { mutableStateOf(existingBot?.codingToolsEnabled ?: true) }
     var liveVision by remember { mutableStateOf(existingBot?.liveVisionEnabled ?: false) }
     var voiceReplies by remember { mutableStateOf(existingBot?.voiceRepliesEnabled ?: true) }
 
@@ -1064,6 +1245,7 @@ fun BotEditorDialog(
                 HorizontalDivider(color = MonoColors.BorderHairline)
                 SwitchRow("الاتصال بالإنترنت والبحث", webSearch) { webSearch = it }
                 SwitchRow("التحكم الكامل بالهاتف والنقر", phoneControl) { phoneControl = it }
+                SwitchRow("ترسانة البرمجة (Python/TS/WebView/الطرفية)", codingTools) { codingTools = it }
                 SwitchRow("الرؤية اللحظية للشاشة", liveVision) { liveVision = it }
                 SwitchRow("الرد الصوتي التلقائي", voiceReplies) { voiceReplies = it }
 
@@ -1082,6 +1264,7 @@ fun BotEditorDialog(
                             contextTokens,
                             webSearch,
                             phoneControl,
+                            codingTools,
                             liveVision,
                             voiceReplies
                         )
@@ -1148,9 +1331,9 @@ fun PermissionsSetupSheet(
             GlassContainer(padding = 12.dp, modifier = Modifier.fillMaxWidth()) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("1. خدمة إمكانية الوصول (التحكم ورؤية الشاشة)", color = MonoColors.PureWhite, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        Text("1. خدمة إمكانية الوصول (التحكم ورؤية الشاشة والإشعارات)", color = MonoColors.PureWhite, fontWeight = FontWeight.Bold, fontSize = 13.sp)
                         Text(
-                            if (accessibilityEnabled) "مفعّلة وجاهزة للنقر والسحب والرؤية" else "مطلوبة ليتمكن المساعد من رؤية الشاشة والنقر كالإنسان",
+                            if (accessibilityEnabled) "مفعّلة وجاهزة للنقر والسحب والرؤية والإشعارات" else "مطلوبة ليتمكن المساعد من رؤية الشاشة والنقر وقراءة الإشعارات",
                             color = MonoColors.WhiteSecondary,
                             fontSize = 11.sp
                         )
