@@ -37,6 +37,7 @@ import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.File
 import java.io.FileOutputStream
+import java.net.URLDecoder
 import java.net.URLEncoder
 import kotlin.random.Random
 
@@ -74,6 +75,9 @@ class GeminiApiClient(
         const val PREF_CUSTOM_RELAY_URL = "custom_relay_base_url"
         private const val DEFAULT_HOST = "https://generativelanguage.googleapis.com"
         private const val INLINE_FILE_LIMIT_BYTES = 6L * 1024L * 1024L
+
+        private const val BROWSER_UA =
+            "Mozilla/5.0 (Linux; Android 13; RMX3363) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
 
         private val FREE_TIER_MODEL_HINTS = setOf(
             "gemini-4-hydrogen",
@@ -233,8 +237,6 @@ class GeminiApiClient(
             modelId = cleanModelId,
             onStatusUpdate = onStatusUpdate
         ) { apiKey ->
-            // عندما تكون أدوات الدوال نشطة (وتتضمن web_search للبحث عبر حسابك في Google)،
-            // لا نُرسل أداة google_search المدمجة معها لأن هيدروجين المجاني يرفضها بـ 429 limit: 0 ويرفع ضغط الـ 503
             var useServerSearch = enableNativeSearch &&
                 !hasFunctions &&
                 !isGemma &&
@@ -519,7 +521,6 @@ class GeminiApiClient(
             }
 
             put("generationConfig", buildJsonObject {
-                // الحد المتزامن الآمن لتفادي امتلاء طابور المعالجة وحدوث 503، والردود الأطول تُكمل تلقائياً
                 val maxOut = (modelMeta?.outputTokenLimit ?: 65536).coerceIn(4096, 65536)
                 put("maxOutputTokens", maxOut)
 
@@ -615,79 +616,117 @@ class GeminiApiClient(
     }
 
     /**
-     * يبحث عبر حسابك في Google مباشرة عند تسجيل الدخول، أو عبر Gemini Grounding المتوافق، مع احتياط فوري
+     * محرك البحث الذكي متعدد المسارات:
+     * 1) جلسة حسابك الشخصي في Google إن كانت مسجلة
+     * 2) Gemini Grounding عبر عدة نماذج ومفاتيح ديناميكياً
+     * 3) Google WebView العام
+     * 4) شبكة البحث المباشر الاحتياطية (DuckDuckGo + Bing + Google News + Wikipedia)
      */
     suspend fun groundedWebSearch(query: String, preferredModelId: String): Result<Pair<String, List<GroundingSource>>> =
         withContext(Dispatchers.IO) {
-            // 1) إذا كنت مسجلاً الدخول بحسابك في Google، يُستخدم حسابك مباشرة كخيار أول
-            if (googleSearcher.hasGoogleSessionCookies()) {
+            val hasAccountSession = googleSearcher.hasGoogleSessionCookies()
+            if (hasAccountSession) {
                 val accountGoogleRes = googleSearcher.searchGoogle(query)
                 if (accountGoogleRes.isSuccess) {
                     return@withContext accountGoogleRes
                 }
             }
 
-            // 2) البحث عبر Gemini Grounding على نموذج مجاني يدعمه (تجنب هيدروجين المجاني لأنه لا يدعم Grounding السيرفر)
+            // 2) تجربة Grounding على نماذج مدعومة عبر تدوير عدة مفاتيح نشطة
             val cleanPref = preferredModelId.removePrefix("models/")
-            val searchModel = when {
-                cleanPref.contains("hydrogen", ignoreCase = true) -> "gemini-3.8-flash"
-                cleanPref.contains("gemini-3") || cleanPref.contains("gemini-2.5") -> cleanPref
-                else -> "gemini-3.8-flash"
-            }
-
-            val keys = keyManager.getAllKeysOnce()
-            val nativeSearchCandidate = keys.firstOrNull {
-                it.status != "INVALID" && !keyManager.isNativeSearchKnownUnsupported(it.id, searchModel)
-            }
-            if (nativeSearchCandidate != null) {
-                val quickNative = runCatching {
-                    val payload = buildJsonObject {
-                        put("contents", buildJsonArray {
-                            add(buildJsonObject {
-                                put("role", "user")
-                                put("parts", buildJsonArray { add(buildJsonObject { put("text", query) }) })
-                            })
-                        })
-                        put("tools", buildJsonArray { add(buildJsonObject { put("google_search", buildJsonObject { }) }) })
-                    }
-                    val req = Request.Builder()
-                        .url("${baseUrl()}/models/$searchModel:generateContent")
-                        .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
-                        .addHeader("x-goog-api-key", nativeSearchCandidate.apiKey)
-                        .build()
-                    val (code, ok, bodyStr) = okHttp.newCall(req).execute().use { r ->
-                        Triple(r.code, r.isSuccessful, r.body?.string().orEmpty())
-                    }
-                    if (!ok) {
-                        if (code == 429 || code == 400) keyManager.markNativeSearchUnsupported(nativeSearchCandidate.id, searchModel)
-                        throw GeminiApiException(code, bodyStr)
-                    }
-                    val parsed = parseGenerateResponse(bodyStr, nativeSearchCandidate.label)
-                    parsed.text to parsed.groundingSources
+            val catalogIds = runCatching { modelDao.getAllOnce().map { it.modelId.removePrefix("models/") } }.getOrDefault(emptyList())
+            val candidateSearchModels = buildList {
+                if (!cleanPref.contains("hydrogen", true) && !cleanPref.contains("gemma", true)) {
+                    add(cleanPref)
                 }
-                if (quickNative.isSuccess) return@withContext quickNative
+                listOf("gemini-3.8-flash", "gemini-3-flash-preview", "gemini-2.5-flash", "gemini-2.5-flash-lite").forEach { m ->
+                    if (m !in this && (catalogIds.isEmpty() || catalogIds.any { it.equals(m, true) })) {
+                        add(m)
+                    }
+                }
+            }.ifEmpty { listOf("gemini-2.5-flash", "gemini-3.8-flash") }
+
+            for (searchModel in candidateSearchModels.take(3)) {
+                val triedKeys = mutableSetOf<Long>()
+                for (keyTry in 0 until 3) {
+                    val key = keyManager.selectBestKey(searchModel, triedKeys) ?: break
+                    triedKeys.add(key.id)
+                    if (keyManager.isNativeSearchKnownUnsupported(key.id, searchModel)) continue
+
+                    val attemptRes = runCatching {
+                        val payload = buildJsonObject {
+                            put("contents", buildJsonArray {
+                                add(buildJsonObject {
+                                    put("role", "user")
+                                    put("parts", buildJsonArray { add(buildJsonObject { put("text", query) }) })
+                                })
+                            })
+                            put("tools", buildJsonArray { add(buildJsonObject { put("google_search", buildJsonObject { }) }) })
+                        }
+                        val req = Request.Builder()
+                            .url("${baseUrl()}/models/$searchModel:generateContent")
+                            .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                            .addHeader("x-goog-api-key", key.apiKey)
+                            .build()
+                        val (code, ok, bodyStr) = okHttp.newCall(req).execute().use { r ->
+                            Triple(r.code, r.isSuccessful, r.body?.string().orEmpty())
+                        }
+                        if (!ok) {
+                            keyManager.reportError(key, searchModel, code, bodyStr)
+                            if (code == 429 || code == 400) {
+                                val l = bodyStr.lowercase()
+                                if (l.contains("limit: 0") || l.contains("grounding") || l.contains("google_search")) {
+                                    keyManager.markNativeSearchUnsupported(key.id, searchModel)
+                                }
+                            }
+                            throw GeminiApiException(code, bodyStr)
+                        }
+                        keyManager.markSuccess(key.id, searchModel)
+                        val parsed = parseGenerateResponse(bodyStr, key.label)
+                        if (parsed.text.isBlank()) throw GeminiApiException(422, "Empty search text")
+                        parsed.text to parsed.groundingSources
+                    }
+                    if (attemptRes.isSuccess) return@withContext attemptRes
+                }
             }
 
-            // 3) Google WebView بدون اشتراط جلسة سابقة
-            val googleWebRes = googleSearcher.searchGoogle(query)
-            if (googleWebRes.isSuccess) {
-                return@withContext googleWebRes
+            // 3) تجربة Google WebView العام إن لم يُجرّب في الخطوة 1
+            if (!hasAccountSession) {
+                val googleWebRes = googleSearcher.searchGoogle(query)
+                if (googleWebRes.isSuccess) {
+                    return@withContext googleWebRes
+                }
             }
 
-            // 4) احتياط فوري متعدد المصادر
+            // 4) البحث المباشر الاحتياطي المعزّز
             directWebSearchFallback(query)
         }
 
     private fun directWebSearchFallback(query: String): Result<Pair<String, List<GroundingSource>>> {
         val encoded = URLEncoder.encode(query, "UTF-8")
         val collectedSources = mutableListOf<GroundingSource>()
+        val seenUrls = mutableSetOf<String>()
         val summaryBuilder = StringBuilder()
 
+        fun addResult(title: String, rawUrl: String, snippet: String) {
+            val cleanTitle = decodeHtmlEntities(title.replace(Regex("<[^>]+>"), "")).trim()
+            val cleanSnippet = decodeHtmlEntities(snippet.replace(Regex("<[^>]+>"), "")).trim()
+            val resolvedUrl = resolveRedirectUrl(rawUrl)
+            if (cleanTitle.length >= 2 && resolvedUrl.startsWith("http") && seenUrls.add(resolvedUrl)) {
+                collectedSources.add(GroundingSource(cleanTitle, resolvedUrl))
+                summaryBuilder.append("• $cleanTitle\n")
+                if (cleanSnippet.isNotBlank()) summaryBuilder.append("  ${cleanSnippet.take(350)}\n")
+                summaryBuilder.append("  $resolvedUrl\n\n")
+            }
+        }
+
+        // 1) DuckDuckGo HTML (مع فك روابط uddg= بشكل صحيح)
         try {
             val req = Request.Builder()
                 .url("https://html.duckduckgo.com/html/?q=$encoded")
                 .get()
-                .addHeader("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36")
+                .addHeader("User-Agent", BROWSER_UA)
+                .addHeader("Accept-Language", "ar,en-US;q=0.9,en;q=0.8")
                 .build()
             val html = okHttp.newCall(req).execute().use { resp ->
                 if (resp.isSuccessful) resp.body?.string().orEmpty() else ""
@@ -697,49 +736,76 @@ class GeminiApiClient(
                 val snippetRegex = Regex("<a[^>]*class=\"result__snippet\"[^>]*>([\\s\\S]*?)</a>")
                 val links = linkRegex.findAll(html).toList()
                 val snippets = snippetRegex.findAll(html).toList()
-                for (i in 0 until minOf(links.size, 7)) {
-                    val rawUrl = links[i].groupValues[1].replace("&amp;", "&")
-                    val cleanTitle = links[i].groupValues[2].replace(Regex("<[^>]+>"), "").trim()
-                    val cleanSnippet = snippets.getOrNull(i)?.groupValues?.get(1)
-                        ?.replace(Regex("<[^>]+>"), "")?.trim().orEmpty()
-                    if (cleanTitle.isNotEmpty() && rawUrl.startsWith("http")) {
-                        collectedSources.add(GroundingSource(cleanTitle, rawUrl))
-                        summaryBuilder.append("• $cleanTitle\n  $cleanSnippet\n  $rawUrl\n\n")
-                    }
+                for (i in 0 until minOf(links.size, 8)) {
+                    addResult(
+                        title = links[i].groupValues[2],
+                        rawUrl = links[i].groupValues[1],
+                        snippet = snippets.getOrNull(i)?.groupValues?.get(1).orEmpty()
+                    )
                 }
             }
         } catch (_: Exception) {
         }
 
-        if (collectedSources.size < 3) {
+        // 2) Bing Search HTML + RSS
+        if (collectedSources.size < 4) {
             try {
-                val rssReq = Request.Builder()
-                    .url("https://news.google.com/rss/search?q=$encoded&hl=ar&gl=EG&ceid=EG:ar")
+                val bingReq = Request.Builder()
+                    .url("https://www.bing.com/search?q=$encoded&format=rss")
                     .get()
-                    .addHeader("User-Agent", "Mozilla/5.0")
+                    .addHeader("User-Agent", BROWSER_UA)
                     .build()
-                val xml = okHttp.newCall(rssReq).execute().use { resp ->
+                val xml = okHttp.newCall(bingReq).execute().use { resp ->
                     if (resp.isSuccessful) resp.body?.string().orEmpty() else ""
                 }
-                val itemRegex = Regex("<item>[\\s\\S]*?<title>([\\s\\S]*?)</title>[\\s\\S]*?<link>([\\s\\S]*?)</link>[\\s\\S]*?</item>")
-                for (m in itemRegex.findAll(xml).take(6)) {
-                    val title = m.groupValues[1].replace("<![CDATA[", "").replace("]]>", "").trim()
-                    val link = m.groupValues[2].trim()
-                    if (title.isNotEmpty() && link.startsWith("http")) {
-                        collectedSources.add(GroundingSource(title, link))
-                        summaryBuilder.append("• $title\n  $link\n\n")
-                    }
+                val itemRegex = Regex("<item>([\\s\\S]*?)</item>")
+                for (item in itemRegex.findAll(xml).take(7)) {
+                    val block = item.groupValues[1]
+                    val t = Regex("<title>([\\s\\S]*?)</title>").find(block)?.groupValues?.get(1).orEmpty()
+                        .replace("<![CDATA[", "").replace("]]>", "")
+                    val l = Regex("<link>([\\s\\S]*?)</link>").find(block)?.groupValues?.get(1).orEmpty().trim()
+                    val d = Regex("<description>([\\s\\S]*?)</description>").find(block)?.groupValues?.get(1).orEmpty()
+                        .replace("<![CDATA[", "").replace("]]>", "")
+                    addResult(t, l, d)
                 }
             } catch (_: Exception) {
             }
         }
 
-        if (collectedSources.isEmpty()) {
-            for (lang in listOf("ar", "en")) {
+        // 3) Google News RSS (تحديد اللغة تلقائياً حسب الاستعلام)
+        if (collectedSources.size < 4) {
+            try {
+                val hasArabic = Regex("[\\u0600-\\u06FF]").containsMatchIn(query)
+                val langParams = if (hasArabic) "hl=ar&gl=EG&ceid=EG:ar" else "hl=en-US&gl=US&ceid=US:en"
+                val rssReq = Request.Builder()
+                    .url("https://news.google.com/rss/search?q=$encoded&$langParams")
+                    .get()
+                    .addHeader("User-Agent", BROWSER_UA)
+                    .build()
+                val xml = okHttp.newCall(rssReq).execute().use { resp ->
+                    if (resp.isSuccessful) resp.body?.string().orEmpty() else ""
+                }
+                val itemRegex = Regex("<item>([\\s\\S]*?)</item>")
+                for (m in itemRegex.findAll(xml).take(6)) {
+                    val block = m.groupValues[1]
+                    val title = Regex("<title>([\\s\\S]*?)</title>").find(block)?.groupValues?.get(1).orEmpty()
+                        .replace("<![CDATA[", "").replace("]]>", "")
+                    val link = Regex("<link>([\\s\\S]*?)</link>").find(block)?.groupValues?.get(1).orEmpty().trim()
+                    addResult(title, link, "")
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        // 4) Wikipedia API مع User-Agent رسمي
+        if (collectedSources.size < 2) {
+            val langs = if (Regex("[\\u0600-\\u06FF]").containsMatchIn(query)) listOf("ar", "en") else listOf("en", "ar")
+            for (lang in langs) {
                 try {
                     val wikiReq = Request.Builder()
                         .url("https://$lang.wikipedia.org/w/api.php?action=query&list=search&srsearch=$encoded&format=json&utf8=1&srlimit=4")
                         .get()
+                        .addHeader("User-Agent", "MonolithBot/2.0 (Android 13; https://github.com/monolith)")
                         .build()
                     val body = okHttp.newCall(wikiReq).execute().use { if (it.isSuccessful) it.body?.string().orEmpty() else "" }
                     if (body.isNotBlank()) {
@@ -747,11 +813,9 @@ class GeminiApiClient(
                         if (arr != null) {
                             for (el in arr) {
                                 val title = el.jsonObject["title"]?.jsonPrimitive?.content ?: continue
-                                val snippet = el.jsonObject["snippet"]?.jsonPrimitive?.content
-                                    ?.replace(Regex("<[^>]+>"), "").orEmpty()
+                                val snippet = el.jsonObject["snippet"]?.jsonPrimitive?.content.orEmpty()
                                 val url = "https://$lang.wikipedia.org/wiki/${URLEncoder.encode(title.replace(" ", "_"), "UTF-8")}"
-                                collectedSources.add(GroundingSource(title, url))
-                                summaryBuilder.append("• $title (Wikipedia)\n  $snippet\n  $url\n\n")
+                                addResult("$title (Wikipedia)", url, snippet)
                             }
                         }
                     }
@@ -764,8 +828,40 @@ class GeminiApiClient(
         return if (summaryBuilder.isNotEmpty()) {
             Result.success(summaryBuilder.toString().trim() to collectedSources)
         } else {
-            Result.failure(Exception("تعذر الحصول على نتائج بحث؛ تأكد من اتصال الإنترنت أو سجل الدخول بحسابك من الإعدادات."))
+            Result.failure(Exception("تعذر الحصول على نتائج بحث؛ تأكد من اتصال الإنترنت أو افتح رابط البحث مباشرة."))
         }
+    }
+
+    private fun resolveRedirectUrl(rawUrl: String): String {
+        var u = decodeHtmlEntities(rawUrl).trim()
+        if (u.startsWith("//")) u = "https:$u"
+        if (u.startsWith("/l/?")) u = "https://duckduckgo.com$u"
+        if (u.contains("uddg=")) {
+            val match = Regex("[?&]uddg=([^&]+)").find(u)
+            if (match != null) {
+                runCatching {
+                    u = URLDecoder.decode(match.groupValues[1], "UTF-8")
+                }
+            }
+        }
+        return u
+    }
+
+    private fun decodeHtmlEntities(input: String): String {
+        return input
+            .replace("&amp;", "&")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&apos;", "'")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&nbsp;", " ")
+            .replace(Regex("&#(\\d+);")) { m ->
+                m.groupValues[1].toIntOrNull()?.toChar()?.toString() ?: ""
+            }
+            .replace(Regex("&#x([0-9a-fA-F]+);")) { m ->
+                m.groupValues[1].toIntOrNull(16)?.toChar()?.toString() ?: ""
+            }
     }
 
     suspend fun generateImageToFile(prompt: String, outputFile: File): Result<File> =
@@ -962,28 +1058,127 @@ class GeminiApiClient(
         return uri
     }
 
+    /**
+     * قراءة صفحات الويب بموثوقية عالية:
+     * 1) ترويسات Chrome Android الكاملة
+     * 2) دعم JSON / XML / TXT / CSV المباشر
+     * 3) تحوّل تلقائي فوري لـ WebView المصيّر عند أي 403/429/Cloudflare أو تطبيق React/SPA فارغ
+     */
     suspend fun fetchWebpageText(url: String): Result<String> = withContext(Dispatchers.IO) {
+        val cleanUrl = url.trim()
+        if (!cleanUrl.startsWith("http://") && !cleanUrl.startsWith("https://")) {
+            return@withContext Result.failure(IllegalArgumentException("الرابط غير صالح: $url"))
+        }
+
         try {
             val req = Request.Builder()
-                .url(url)
+                .url(cleanUrl)
                 .get()
-                .addHeader("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36")
+                .addHeader("User-Agent", BROWSER_UA)
+                .addHeader("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,application/json;q=0.9,*/*;q=0.8")
+                .addHeader("Accept-Language", "ar,en-US;q=0.9,en;q=0.8")
+                .addHeader("Cache-Control", "no-cache")
+                .addHeader("Upgrade-Insecure-Requests", "1")
                 .build()
-            okHttp.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    return@withContext Result.failure(Exception("HTTP ${resp.code}"))
+
+            val outcome = okHttp.newCall(req).execute().use { resp ->
+                val code = resp.code
+                val contentType = resp.header("Content-Type")?.lowercase().orEmpty()
+                val rawBody = if (code in 200..299 && !contentType.contains("application/pdf")) {
+                    resp.body?.string().orEmpty()
+                } else {
+                    ""
                 }
-                val raw = resp.body?.string().orEmpty()
-                val stripped = raw
-                    .replace(Regex("<script[^>]*>[\\s\\S]*?</script>", RegexOption.IGNORE_CASE), " ")
-                    .replace(Regex("<style[^>]*>[\\s\\S]*?</style>", RegexOption.IGNORE_CASE), " ")
-                    .replace(Regex("<[^>]+>"), " ")
-                    .replace(Regex("\\s+"), " ")
-                    .trim()
-                Result.success(stripped.take(24_000))
+                Triple(code, contentType, rawBody)
             }
+
+            val (code, contentType, raw) = outcome
+
+            if (code in 400..599) {
+                if (code == 403 || code == 406 || code == 429 || code == 503 || code == 520 || code == 521) {
+                    val rendered = googleSearcher.fetchRenderedWebpage(cleanUrl)
+                    if (rendered.isSuccess) return@withContext rendered
+                }
+                return@withContext Result.failure(Exception("تعذر فتح الرابط: HTTP $code"))
+            }
+
+            if (contentType.contains("application/pdf")) {
+                return@withContext Result.success(
+                    "الرابط يشير إلى ملف PDF ($cleanUrl). استخدم download_and_send_file أو حمّله إلى workspace ثم اقرأه بأداة parse_document."
+                )
+            }
+
+            if (contentType.contains("application/json") ||
+                contentType.contains("text/plain") ||
+                contentType.contains("text/csv") ||
+                contentType.contains("application/xml") ||
+                contentType.contains("text/xml")
+            ) {
+                return@withContext Result.success(raw.take(36_000))
+            }
+
+            val rawLower = raw.lowercase()
+            val looksBlockedOrChallenge = rawLower.contains("just a moment") ||
+                rawLower.contains("cf-browser-verification") ||
+                rawLower.contains("enable javascript and cookies") ||
+                rawLower.contains("checking your browser")
+
+            val title = Regex("<title[^>]*>([\\s\\S]*?)</title>", RegexOption.IGNORE_CASE)
+                .find(raw)?.groupValues?.get(1)
+                ?.let { decodeHtmlEntities(it).trim() }.orEmpty()
+
+            val stripped = raw
+                .replace(Regex("<script[^>]*>[\\s\\S]*?</script>", RegexOption.IGNORE_CASE), " ")
+                .replace(Regex("<style[^>]*>[\\s\\S]*?</style>", RegexOption.IGNORE_CASE), " ")
+                .replace(Regex("<noscript[^>]*>[\\s\\S]*?</noscript>", RegexOption.IGNORE_CASE), " ")
+                .replace(Regex("<svg[^>]*>[\\s\\S]*?</svg>", RegexOption.IGNORE_CASE), " ")
+                .replace(Regex("</?(p|div|br|li|h[1-6]|tr|section|article)[^>]*>", RegexOption.IGNORE_CASE), "\n")
+                .replace(Regex("<[^>]+>"), " ")
+                .let { decodeHtmlEntities(it) }
+                .replace(Regex("[ \\t]+"), " ")
+                .replace(Regex("\\n{3,}"), "\n\n")
+                .trim()
+
+            val looksLikeSpa = stripped.length < 320 && (
+                rawLower.contains("id=\"root\"") ||
+                    rawLower.contains("id=\"app\"") ||
+                    rawLower.contains("__next_data__") ||
+                    rawLower.contains("<script")
+                )
+
+            if (looksBlockedOrChallenge || looksLikeSpa || stripped.length < 100) {
+                val rendered = googleSearcher.fetchRenderedWebpage(cleanUrl)
+                if (rendered.isSuccess) return@withContext rendered
+            }
+
+            if (stripped.isEmpty()) {
+                return@withContext Result.failure(Exception("محتوى الصفحة فارغ."))
+            }
+
+            val extractedLinks = Regex("<a[^>]*href=\"(https?://[^\"]+)\"[^>]*>([\\s\\S]*?)</a>", RegexOption.IGNORE_CASE)
+                .findAll(raw)
+                .mapNotNull { m ->
+                    val href = m.groupValues[1]
+                    val label = decodeHtmlEntities(m.groupValues[2].replace(Regex("<[^>]+>"), "")).trim()
+                    if (label.length >= 2) "• ${label.take(60)} -> $href" else null
+                }
+                .distinct()
+                .take(18)
+                .joinToString("\n")
+
+            val finalOut = buildString {
+                if (title.isNotBlank()) append("العنوان: $title\n")
+                append("الرابط: $cleanUrl\n\n")
+                append(stripped.take(28_000))
+                if (extractedLinks.isNotBlank()) {
+                    append("\n\n[أهم الروابط بالصفحة]:\n$extractedLinks")
+                }
+            }.trim()
+
+            Result.success(finalOut)
         } catch (e: Exception) {
-            Result.failure(e)
+            val renderedFallback = googleSearcher.fetchRenderedWebpage(cleanUrl)
+            if (renderedFallback.isSuccess) renderedFallback else Result.failure(e)
         }
     }
 
@@ -993,7 +1188,7 @@ class GeminiApiClient(
                 val req = Request.Builder()
                     .url(url)
                     .get()
-                    .addHeader("User-Agent", "Mozilla/5.0 (Linux; Android 13) Mobile")
+                    .addHeader("User-Agent", BROWSER_UA)
                     .build()
                 okHttp.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) {
