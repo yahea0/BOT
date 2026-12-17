@@ -2,6 +2,8 @@ package com.yahea.bot.automation
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.util.Base64
 import com.yahea.bot.data.AttachmentItem
 import com.yahea.bot.data.BotDatabase
@@ -56,7 +58,12 @@ data class AgentUiState(
     val liveThoughtsText: String = "",
     val liveAnswerText: String = "",
     val liveToolLogs: List<ToolExecutionLog> = emptyList(),
-    val uploadingAttachmentIds: Map<String, String> = emptyMap()
+    val uploadingAttachmentIds: Map<String, String> = emptyMap(),
+    val canResume: Boolean = false,
+    val resumeErrorMessage: String? = null,
+    val resumeBotId: String? = null,
+    val isThinkingPhase: Boolean = false,
+    val elapsedSeconds: Long = 0L
 )
 
 class AgentEngine(
@@ -72,8 +79,10 @@ class AgentEngine(
     private val json: Json
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val checkpointPrefs = context.getSharedPreferences("monolith_checkpoints", Context.MODE_PRIVATE)
     private var currentTaskJob: Job? = null
     private var liveVisionWatcherJob: Job? = null
+    private var elapsedTickerJob: Job? = null
 
     private val _state = MutableStateFlow(AgentUiState())
     val state: StateFlow<AgentUiState> = _state.asStateFlow()
@@ -230,9 +239,91 @@ class AgentEngine(
         )
     }
 
+    private fun isNetworkAvailable(): Boolean {
+        return try {
+            val cm = context.getSystemService(ConnectivityManager::class.java) ?: return true
+            val net = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(net) ?: return false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    private fun formatArabicDuration(elapsedMs: Long): String {
+        val totalSec = (elapsedMs / 1000L).coerceAtLeast(1L)
+        val hours = totalSec / 3600L
+        val mins = (totalSec % 3600L) / 60L
+        val secs = totalSec % 60L
+        return buildString {
+            if (hours > 0) append("$hours س ")
+            if (mins > 0) append("$mins د ")
+            append("$secs ث")
+        }.trim()
+    }
+
+    private fun saveCheckpoint(
+        botId: String,
+        thoughts: String,
+        answer: String,
+        toolLogs: List<ToolExecutionLog>,
+        contents: List<JsonElement>,
+        elapsedMs: Long,
+        errorMsg: String?,
+        speakResponse: Boolean
+    ) {
+        try {
+            val payload = buildJsonObject {
+                put("botId", botId)
+                put("thoughts", thoughts)
+                put("answer", answer)
+                put("toolLogsJson", json.encodeToString(toolLogs))
+                put("contentsJson", JsonArray(contents).toString())
+                put("elapsedMs", elapsedMs)
+                put("errorMsg", errorMsg ?: "")
+                put("speakResponse", speakResponse)
+                put("savedAtMs", System.currentTimeMillis())
+            }.toString()
+            checkpointPrefs.edit().putString("active_checkpoint", payload).apply()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun clearCheckpoint() {
+        checkpointPrefs.edit().remove("active_checkpoint").apply()
+    }
+
+    private fun loadCheckpoint(botId: String): JsonObject? {
+        return try {
+            val raw = checkpointPrefs.getString("active_checkpoint", null) ?: return null
+            val obj = json.parseToJsonElement(raw).jsonObject
+            if (obj["botId"]?.jsonPrimitive?.content == botId) obj else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun resumeInterruptedTask(botId: String) {
+        if (_state.value.isRunning) return
+        val cp = loadCheckpoint(botId)
+        currentTaskJob?.cancel()
+        currentTaskJob = scope.launch {
+            val bot = database.botDao().getById(botId) ?: return@launch
+            executeAgentLoop(
+                bot = bot,
+                attachCurrentScreenSnapshot = false,
+                speakResponse = cp?.get("speakResponse")?.jsonPrimitive?.booleanOrNull ?: bot.voiceRepliesEnabled,
+                resumedCheckpoint = cp
+            )
+        }
+    }
+
     fun cancelCurrentRun() {
+        elapsedTickerJob?.cancel()
+        elapsedTickerJob = null
         currentTaskJob?.cancel()
         currentTaskJob = null
+        clearCheckpoint()
         voiceManager.stopListening()
         voiceManager.stopSpeaking()
         AgentForegroundService.stop(context)
@@ -242,50 +333,97 @@ class AgentEngine(
             liveThoughtsText = "",
             liveAnswerText = "",
             liveToolLogs = emptyList(),
-            uploadingAttachmentIds = emptyMap()
+            uploadingAttachmentIds = emptyMap(),
+            canResume = false,
+            resumeErrorMessage = null,
+            isThinkingPhase = false
         )
     }
 
-    private fun updateLiveStatus(text: String) {
-        _state.value = _state.value.copy(statusText = text)
+    private fun updateLiveStatus(text: String, isThinking: Boolean = _state.value.isThinkingPhase) {
+        _state.value = _state.value.copy(statusText = text, isThinkingPhase = isThinking)
         AgentForegroundService.startOrUpdate(context, text)
     }
 
     private suspend fun executeAgentLoop(
         bot: BotEntity,
         attachCurrentScreenSnapshot: Boolean,
-        speakResponse: Boolean
+        speakResponse: Boolean,
+        resumedCheckpoint: JsonObject? = null
     ) {
         val messageDao = database.chatMessageDao()
+        val priorElapsedMs = resumedCheckpoint?.get("elapsedMs")?.jsonPrimitive?.longOrNull ?: 0L
+        val loopStartWallMs = System.currentTimeMillis()
+        fun totalElapsedMs(): Long = priorElapsedMs + (System.currentTimeMillis() - loopStartWallMs)
+
+        elapsedTickerJob?.cancel()
+        elapsedTickerJob = scope.launch {
+            while (isActive) {
+                _state.value = _state.value.copy(elapsedSeconds = totalElapsedMs() / 1000L)
+                delay(1000L)
+            }
+        }
+
         _state.value = _state.value.copy(
             isRunning = true,
             activeBotId = bot.id,
-            statusText = "جاري تحضير السياق...",
-            liveThoughtsText = "",
-            liveAnswerText = "",
-            liveToolLogs = emptyList()
+            statusText = if (resumedCheckpoint != null) "جاري استكمال العمل من النقطة التي توقف عندها..." else "أنا أعمل حالياً على تحضير السياق...",
+            liveThoughtsText = resumedCheckpoint?.get("thoughts")?.jsonPrimitive?.content.orEmpty(),
+            liveAnswerText = resumedCheckpoint?.get("answer")?.jsonPrimitive?.content.orEmpty(),
+            liveToolLogs = emptyList(),
+            canResume = false,
+            resumeErrorMessage = null,
+            isThinkingPhase = true,
+            elapsedSeconds = priorElapsedMs / 1000L
         )
-        AgentForegroundService.startOrUpdate(context, "بدأ العمل: ${bot.name}")
+        AgentForegroundService.startOrUpdate(context, if (resumedCheckpoint != null) "استكمال العمل: ${bot.name}" else "بدأ العمل: ${bot.name}")
+
+        var contentsForCheckpoint: List<JsonElement> = emptyList()
+        var thoughtsForCheckpoint = StringBuilder()
+        var toolLogsForCheckpoint = mutableListOf<ToolExecutionLog>()
+        var answerForCheckpoint = ""
 
         try {
-            val history = messageDao.getForBotOnce(bot.id)
-            val anyValidKey = database.apiKeyDao().getAllOnce()
-                .firstOrNull { k -> k.status != "INVALID" }?.apiKey
-
-            val contentsMutable = geminiClient.convertHistoryToContents(
-                history = history,
-                currentApiKey = anyValidKey,
-                contextTokenLimit = bot.contextTokenLimit,
-                onUploadProgress = { attId, statusLabel ->
-                    val currentMap = _state.value.uploadingAttachmentIds.toMutableMap()
-                    if (statusLabel == "تم") {
-                        currentMap.remove(attId)
-                    } else {
-                        currentMap[attId] = statusLabel
+            val contentsMutable: MutableList<JsonElement> = if (resumedCheckpoint != null) {
+                val restoredRaw = resumedCheckpoint["contentsJson"]?.jsonPrimitive?.content.orEmpty()
+                val restoredList = runCatching {
+                    json.parseToJsonElement(restoredRaw).jsonArray.toMutableList()
+                }.getOrNull()
+                if (!restoredList.isNullOrEmpty()) {
+                    restoredList.apply {
+                        add(buildJsonObject {
+                            put("role", "user")
+                            put("parts", buildJsonArray {
+                                add(buildJsonObject {
+                                    put("text", "[استكمال تلقائي] انقطع الاتصال مؤقتاً وعاد الآن. استكمل العمل مباشرة من النقطة التي توقفت عندها دون إعادة الخطوات أو النصوص المكتوبة مسبقاً.")
+                                })
+                            })
+                        })
                     }
-                    _state.value = _state.value.copy(uploadingAttachmentIds = currentMap)
+                } else {
+                    val history = messageDao.getForBotOnce(bot.id)
+                    val anyValidKey = database.apiKeyDao().getAllOnce().firstOrNull { k -> k.status != "INVALID" }?.apiKey
+                    geminiClient.convertHistoryToContents(history, anyValidKey, bot.contextTokenLimit).toMutableList()
                 }
-            ).toMutableList()
+            } else {
+                val history = messageDao.getForBotOnce(bot.id)
+                val anyValidKey = database.apiKeyDao().getAllOnce()
+                    .firstOrNull { k -> k.status != "INVALID" }?.apiKey
+                geminiClient.convertHistoryToContents(
+                    history = history,
+                    currentApiKey = anyValidKey,
+                    contextTokenLimit = bot.contextTokenLimit,
+                    onUploadProgress = { attId, statusLabel ->
+                        val currentMap = _state.value.uploadingAttachmentIds.toMutableMap()
+                        if (statusLabel == "تم") {
+                            currentMap.remove(attId)
+                        } else {
+                            currentMap[attId] = statusLabel
+                        }
+                        _state.value = _state.value.copy(uploadingAttachmentIds = currentMap)
+                    }
+                ).toMutableList()
+            }
 
             _state.value = _state.value.copy(uploadingAttachmentIds = emptyMap())
 
@@ -336,23 +474,39 @@ class AgentEngine(
             }
 
             val functionDeclarations = buildToolDeclarations(bot, includeSubAgent = true)
-            val accumulatedToolLogs = mutableListOf<ToolExecutionLog>()
-            val accumulatedThoughts = StringBuilder()
+            val restoredLogs = resumedCheckpoint?.get("toolLogsJson")?.jsonPrimitive?.content?.let { raw ->
+                runCatching { json.decodeFromString<List<ToolExecutionLog>>(raw) }.getOrNull()
+            }.orEmpty()
+            val accumulatedToolLogs = restoredLogs.toMutableList()
+            val accumulatedThoughts = StringBuilder(resumedCheckpoint?.get("thoughts")?.jsonPrimitive?.content.orEmpty())
             val accumulatedSources = mutableListOf<GroundingSource>()
             val generatedAttachments = mutableListOf<AttachmentItem>()
 
+            thoughtsForCheckpoint = accumulatedThoughts
+            toolLogsForCheckpoint = accumulatedToolLogs
+            contentsForCheckpoint = contentsMutable
+
             var activeModelId = bot.modelId
             var fallbackNoticeAdded = false
-            var finalAnswerText = ""
+            var finalAnswerText = resumedCheckpoint?.get("answer")?.jsonPrimitive?.content.orEmpty()
+            answerForCheckpoint = finalAnswerText
             var lastRawParts = "[]"
+
+            _state.value = _state.value.copy(
+                liveToolLogs = accumulatedToolLogs.toList(),
+                liveThoughtsText = accumulatedThoughts.toString(),
+                liveAnswerText = finalAnswerText
+            )
 
             val maxAgentSteps = if (bot.phoneControlEnabled) 2500 else 90
             var emptyAfterToolsNudges = 0
             val staticSystemPrompt = buildDynamicSystemInstruction(bot)
 
             for (step in 1..maxAgentSteps) {
+                saveCheckpoint(bot.id, accumulatedThoughts.toString(), finalAnswerText, accumulatedToolLogs, contentsMutable, totalElapsedMs(), null, speakResponse)
                 updateLiveStatus(
-                    if (step == 1) "جاري التفكير والبث الحي..." else "الخطوة #$step من المهمة..."
+                    if (step == 1 && resumedCheckpoint == null) "جاري التفكير..." else "أنا أعمل حالياً على الخطوة #$step من المهمة...",
+                    isThinking = true
                 )
 
                 val compactedContents = compactAndPruneWorkingContext(contentsMutable, accumulatedToolLogs)
@@ -491,7 +645,8 @@ class AgentEngine(
                 }
             }
 
-            val finalText = finalAnswerText.ifBlank {
+            val durationLabel = formatArabicDuration(totalElapsedMs())
+            val rawFinalText = finalAnswerText.ifBlank {
                 if (accumulatedToolLogs.isNotEmpty()) {
                     "اكتملت المهمة (${accumulatedToolLogs.size} خطوة):\n" +
                         accumulatedToolLogs.joinToString("\n") { "• ${if (it.success) "✓" else "✕"} ${it.summary}" }
@@ -499,6 +654,7 @@ class AgentEngine(
                     "تم تنفيذ طلبك."
                 }
             }
+            val finalText = "$rawFinalText\n\n⏱ استغرقت المهمة: $durationLabel"
 
             val assistantMsg = ChatMessageEntity(
                 id = UUID.randomUUID().toString(),
@@ -513,51 +669,81 @@ class AgentEngine(
                 timestampMs = System.currentTimeMillis()
             )
             messageDao.upsert(assistantMsg)
+            clearCheckpoint()
 
-            if (speakResponse && assistantMsg.text.isNotBlank()) {
-                voiceManager.speak(assistantMsg.text)
+            if (speakResponse && rawFinalText.isNotBlank()) {
+                voiceManager.speak(rawFinalText)
             }
 
-            AgentForegroundService.notifyTaskFinished(context, bot.name, assistantMsg.text)
+            AgentForegroundService.notifyTaskFinished(context, bot.name, "⏱ $durationLabel • $rawFinalText")
 
+            elapsedTickerJob?.cancel()
+            elapsedTickerJob = null
             _state.value = _state.value.copy(
                 isRunning = false,
-                statusText = "جاهز",
+                statusText = "اكتملت المهمة خلال $durationLabel",
                 liveThoughtsText = "",
                 liveAnswerText = "",
                 liveToolLogs = emptyList(),
-                uploadingAttachmentIds = emptyMap()
+                uploadingAttachmentIds = emptyMap(),
+                canResume = false,
+                resumeErrorMessage = null,
+                isThinkingPhase = false
             )
         } catch (ce: CancellationException) {
+            elapsedTickerJob?.cancel()
+            elapsedTickerJob = null
             _state.value = _state.value.copy(
                 isRunning = false,
                 statusText = "تم الإيقاف",
                 liveThoughtsText = "",
                 liveAnswerText = "",
                 liveToolLogs = emptyList(),
-                uploadingAttachmentIds = emptyMap()
+                uploadingAttachmentIds = emptyMap(),
+                isThinkingPhase = false
             )
             throw ce
         } catch (e: Exception) {
-            val cleanErr = e.message?.trim().orEmpty().ifEmpty { "خطأ غير متوقع أثناء الاتصال." }
+            elapsedTickerJob?.cancel()
+            elapsedTickerJob = null
+            val durationLabel = formatArabicDuration(totalElapsedMs())
+            val cleanErr = e.message?.trim().orEmpty().ifEmpty { "انقطع الاتصال مؤقتاً — يمكنك الضغط على (استكمال العمل) للمتابعة من حيث توقفت." }
+            saveCheckpoint(
+                botId = bot.id,
+                thoughts = thoughtsForCheckpoint.toString(),
+                answer = _state.value.liveAnswerText.ifBlank { answerForCheckpoint },
+                toolLogs = toolLogsForCheckpoint,
+                contents = contentsForCheckpoint,
+                elapsedMs = totalElapsedMs(),
+                errorMsg = cleanErr,
+                speakResponse = speakResponse
+            )
             val errMessage = ChatMessageEntity(
                 id = UUID.randomUUID().toString(),
                 botId = bot.id,
                 role = "model",
-                text = cleanErr,
+                text = "توقفت المهمة مؤقتاً ($durationLabel): $cleanErr\n\nاضغط على زر **استكمال العمل** بالأسفل لإكمالها من نفس النقطة دون إعادة.",
+                thoughtsText = thoughtsForCheckpoint.toString().trim().takeIf { it.isNotEmpty() },
+                toolLogsJson = json.encodeToString(toolLogsForCheckpoint),
                 timestampMs = System.currentTimeMillis()
             )
             messageDao.upsert(errMessage)
-            AgentForegroundService.notifyTaskFinished(context, bot.name, cleanErr)
+            AgentForegroundService.notifyTaskFinished(context, bot.name, "توقفت مؤقتاً (اضغط استكمال العمل): $cleanErr")
             _state.value = _state.value.copy(
                 isRunning = false,
-                statusText = "خطأ",
+                statusText = "توقفت مؤقتاً — جاهز للاستكمال",
                 liveThoughtsText = "",
                 liveAnswerText = "",
                 liveToolLogs = emptyList(),
-                uploadingAttachmentIds = emptyMap()
+                uploadingAttachmentIds = emptyMap(),
+                canResume = true,
+                resumeErrorMessage = cleanErr,
+                resumeBotId = bot.id,
+                isThinkingPhase = false
             )
         } finally {
+            elapsedTickerJob?.cancel()
+            elapsedTickerJob = null
             AgentForegroundService.stop(context)
         }
     }
@@ -587,7 +773,7 @@ class AgentEngine(
         if (isFallbackEligibleError(primaryErr)) {
             val fallbackModels = buildFallbackModelChain(bot.modelId)
             for (altModel in fallbackModels) {
-                updateLiveStatus("ضغط مرتفع على ${bot.modelId.removePrefix("models/")} — تحويل تلقائي إلى $altModel...")
+                updateLiveStatus("تعذّر الرد من ${bot.modelId.removePrefix("models/")} — سأحاول الآن عبر النموذج البديل $altModel...", isThinking = true)
                 val altBot = bot.copy(modelId = altModel)
                 val altRes = executeSingleModelWithNetworkRetry(
                     bot = altBot,
@@ -614,11 +800,19 @@ class AgentEngine(
         priorThoughts: String,
         alreadyWrittenAnswer: String,
         systemInstructionText: String,
-        maxTransientNetRetries: Int = 2,
+        maxTransientNetRetries: Int = 5,
         emitToMainLiveUi: Boolean = true
     ): Result<GeminiGenerationResult> {
+        val retryDelaysMs = longArrayOf(3_000L, 6_000L, 12_000L, 22_000L, 35_000L)
         var lastErr: Throwable? = null
         for (netTry in 0..maxTransientNetRetries) {
+            var offlineWaitedSec = 0
+            while (!isNetworkAvailable() && offlineWaitedSec < 90) {
+                updateLiveStatus("انقطع الإنترنت — أنتظر عودة الاتصال تلقائياً لاستكمال العمل (${offlineWaitedSec}ث)...", isThinking = true)
+                delay(3_000L)
+                offlineWaitedSec += 3
+            }
+
             val res = geminiClient.generateTurnStreaming(
                 bot = bot,
                 contents = contents,
@@ -655,8 +849,9 @@ class AgentEngine(
                 msg.contains("broken pipe") ||
                 msg.contains("unable to resolve")
             if (!isTransientNetwork || netTry == maxTransientNetRetries) break
-            updateLiveStatus("إعادة تثبيت الاتصال بالشبكة...")
-            delay(1600L * (netTry + 1))
+            val waitMs = retryDelaysMs[netTry.coerceIn(0, retryDelaysMs.lastIndex)]
+            updateLiveStatus("تعذّر الاتصال (${lastErr?.message?.take(40) ?: "مهلة الشبكة"}) — سأحاول مجدداً خلال ${waitMs / 1000L}ث (محاولة ${netTry + 1} من $maxTransientNetRetries)...", isThinking = true)
+            delay(waitMs)
         }
         return Result.failure(lastErr ?: IllegalStateException("فشل الاتصال بالشبكة"))
     }
@@ -1652,7 +1847,8 @@ class AgentEngine(
                 append("\n• الويب والبحث العالمي: `web_search` متعدد المصادر، `fetch_webpage`، ومتصفح SPA المصيّر `fetch_rendered_webpage`.")
             }
             append("\n• الذاكرة والتنظيم: لديك ذاكرة دائمة FTS4 (`memory_save`/`memory_search`) عبر كل الجلسات، ومتتبع خطط (`task_tracker`)، ووكيل فرعي (`spawn_subagent`)، وفاحص بصري/صوتي (`inspect_image`/`inspect_media`).")
-            append("\n• قواعد العمل الاحترافي: استخدم `workspace_patch_file` عند تعديل الملفات بدلاً من إعادة كتابتها بالكامل. وعند برمجة صفحة HTML/لعبة اختبرها عبر `webview_test_render` للتحقق بصرياً ومن خلوها من أخطاء Console قبل تسليمها. ضع الأكواد دائماً داخل ```lang ... ```.")
+            append("\n• الاعتماد السحابي والذاتي بدون تحميل يدوي: لا تطلب من المستخدم أبداً تحميل ملفات أو أدوات إلى هاتفه؛ استخدم المكتبات عبر CDN/الإنترنت أو الأدوات السحابية وواجهات الويب (`fetch_webpage`/`web_search`/`github_tool`/`run_python`/`run_javascript_eval`) لجلب كل ما تحتاجه تلقائياً وبسرعة.")
+            append("\n• قواعد العمل الاحترافي: استخدم `workspace_patch_file` عند تعديل الملفات بدلاً من إعادة كتابتها بالكامل. وعند برمجة صفحة HTML/لعبة اختبرها عبر `webview_test_render` للتحقق بصرياً ومن خلوها من أخطاء Console قبل تسليمها. إذا فشلت خطوة أو أداة فاشرح السبب بإيجاز وجرّب بديلاً عملياً فوراً حتى تنجح. ضع الأكواد دائماً داخل ```lang ... ```.")
         }
     }
 
