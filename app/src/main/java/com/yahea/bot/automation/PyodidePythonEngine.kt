@@ -34,6 +34,9 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 
@@ -83,6 +86,9 @@ class PyodidePythonEngine(
         val rawJson = withTimeoutOrNull(totalTimeoutMs) {
             withContext(Dispatchers.Main) {
                 val wv = ensureBootedWebView()
+                if (!isPyodideReady) {
+                    // ننتظر تنفيذ الدالة لإرجاع سبب فشل التمهيد الفعلي مباشرة
+                }
                 val syncedInputFiles = collectWorkspaceFilesForSync(workspaceRoot)
 
                 val requestPayload = buildJsonObject {
@@ -271,18 +277,29 @@ class PyodidePythonEngine(
                         }
                         if (path.startsWith("/assets/")) {
                             val assetRel = path.removePrefix("/assets/").trimStart('/')
-                            val file = File(localPyodideDir(), assetRel).canonicalFile
-                            if (file.path.startsWith(localPyodideDir().canonicalPath) && file.isFile) {
-                                val mime = when (file.extension.lowercase()) {
-                                    "wasm" -> "application/wasm"
-                                    "js" -> "application/javascript"
-                                    "json" -> "application/json"
-                                    "zip", "whl" -> "application/zip"
-                                    else -> "application/octet-stream"
+                            val rootCanonical = localPyodideDir().canonicalFile
+                            val file = File(rootCanonical, assetRel).canonicalFile
+                            if (file.path.startsWith(rootCanonical.path)) {
+                                // إن لم يكن الملف/الحزمة (مثل numpy/matplotlib/sympy/micropip) محفوظاً محلياً بعد، نزّله من CDN وخزّنه تلقائياً
+                                if (!file.isFile || file.length() < 32L) {
+                                    fetchAndCachePyodideAsset(assetRel, file)
                                 }
-                                val resp = WebResourceResponse(mime, null, FileInputStream(file))
-                                resp.responseHeaders = mapOf("Access-Control-Allow-Origin" to "*")
-                                return resp
+                                if (file.isFile && file.length() >= 32L) {
+                                    val mime = when (file.extension.lowercase()) {
+                                        "wasm" -> "application/wasm"
+                                        "js", "mjs" -> "application/javascript"
+                                        "json" -> "application/json"
+                                        "zip", "whl" -> "application/zip"
+                                        else -> "application/octet-stream"
+                                    }
+                                    val resp = WebResourceResponse(mime, null, FileInputStream(file))
+                                    resp.responseHeaders = mapOf(
+                                        "Access-Control-Allow-Origin" to "*",
+                                        "Cross-Origin-Resource-Policy" to "cross-origin",
+                                        "Cache-Control" to "public, max-age=31536000"
+                                    )
+                                    return resp
+                                }
                             }
                         }
                         return null
@@ -291,6 +308,39 @@ class PyodidePythonEngine(
             }
             warmWebView = wv
             wv.loadUrl("https://pyodide.monolith.local/index.html")
+        }
+    }
+
+    private fun fetchAndCachePyodideAsset(assetRel: String, dest: File): Boolean {
+        val cdnUrl = "https://cdn.jsdelivr.net/pyodide/v0.27.5/full/$assetRel"
+        return try {
+            val conn = (URL(cdnUrl).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 15_000
+                readTimeout = 45_000
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", "MonolithBot/2.0")
+            }
+            conn.connect()
+            if (conn.responseCode !in 200..299) {
+                conn.disconnect()
+                return false
+            }
+            dest.parentFile?.mkdirs()
+            val tmp = File(dest.parentFile, "${dest.name}.tmp")
+            conn.inputStream.use { input ->
+                FileOutputStream(tmp).use { output -> input.copyTo(output) }
+            }
+            conn.disconnect()
+            if (tmp.length() >= 32L) {
+                if (dest.exists()) dest.delete()
+                tmp.renameTo(dest)
+                true
+            } else {
+                tmp.delete()
+                false
+            }
+        } catch (_: Exception) {
+            false
         }
     }
 
@@ -304,6 +354,21 @@ class PyodidePythonEngine(
             <script>
               let pyodideInstance = null;
               let bootError = null;
+              let bootReported = false;
+              function reportBoot(status) {
+                if (bootReported) return;
+                bootReported = true;
+                try { MonolithPyBridge.onBootStatus(status); } catch (_e) {}
+              }
+              window.onerror = function(msg, src, line, col, err) {
+                bootError = String((err && err.stack) ? err.stack : msg);
+                reportBoot("BOOT_ERR:" + bootError);
+              };
+              window.addEventListener("unhandledrejection", function(ev) {
+                const r = ev && ev.reason;
+                bootError = String((r && r.stack) ? r.stack : r);
+                if (!pyodideInstance) reportBoot("BOOT_ERR:" + bootError);
+              });
 
               function u8ToB64(u8) {
                 let bin = "";
@@ -326,10 +391,10 @@ class PyodidePythonEngine(
                   pyodideInstance = await loadPyodide({ indexURL: "$pyodideBaseUrl" });
                   pyodideInstance.FS.mkdirTree("/workspace");
                   pyodideInstance.FS.chdir("/workspace");
-                  MonolithPyBridge.onBootStatus("READY");
+                  reportBoot("READY");
                 } catch (e) {
                   bootError = String(e && e.stack ? e.stack : e);
-                  MonolithPyBridge.onBootStatus("BOOT_ERR:" + bootError);
+                  reportBoot("BOOT_ERR:" + bootError);
                 }
               })();
 
@@ -374,8 +439,12 @@ class PyodidePythonEngine(
                     preMeta[wf.path] = { size: bytes.length, mtime: st.mtime ? st.mtime.getTime() : 0 };
                   }
 
-                  // تحميل الحزم تلقائياً من عبارات import والحزم المحددة
-                  await pyodideInstance.loadPackagesFromImports(req.code);
+                  // تحميل الحزم تلقائياً من عبارات import والحزم المحددة دون كسر الكود الخالص عند عدم الحاجة للإنترنت
+                  try {
+                    await pyodideInstance.loadPackagesFromImports(req.code);
+                  } catch (_impErr) {
+                    // قد تكون الحزمة غير موجودة محلياً أو غير متاحة بدون إنترنت، نتابع ليعود خطأ Python واضح إن لزم
+                  }
                   const extraPkgs = req.packages || [];
                   if (extraPkgs.length > 0) {
                     try {
