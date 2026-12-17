@@ -41,12 +41,20 @@ class AgentForegroundService : Service() {
                 stopSelf()
             }
             ACTION_UPDATE_PROGRESS -> {
-                val status = intent.getStringExtra(EXTRA_STATUS) ?: "يعمل في الخلفية..."
+                ensureLocksHeld()
+                val status = intent.getStringExtra(EXTRA_STATUS) ?: "أنا أعمل حالياً في الخلفية..."
                 val nm = getSystemService(NotificationManager::class.java)
                 nm.notify(BG_NOTIF_ID, buildProgressNotification(status))
             }
         }
         return START_STICKY
+    }
+
+    private fun ensureLocksHeld() {
+        try {
+            if (wakeLock?.isHeld != true) acquireLocks()
+        } catch (_: Exception) {
+        }
     }
 
     private fun acquireLocks() {
@@ -98,8 +106,12 @@ class AgentForegroundService : Service() {
 
         return NotificationCompat.Builder(this, BotApplication.CHANNEL_AGENT_BG)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
-            .setContentTitle("Monolith BOT يعمل في الخلفية")
+            .setContentTitle("Monolith BOT يعمل في الخلفية (مستمر حتى مع قفل الشاشة)")
             .setContentText(status)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(status))
+            .setCategory(NotificationCompat.CATEGORY_PROGRESS)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(openPi)
