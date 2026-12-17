@@ -1295,7 +1295,10 @@ class GeminiApiClient(
         var lastException: Exception? = null
         var serverOverloadCount = 0
         var serverBackoffPasses = 0
-        val maxServerBackoffPasses = 2
+        var networkBackoffPasses = 0
+        val maxServerBackoffPasses = 5
+        val maxNetworkBackoffPasses = 5
+        val backoffScheduleMs = longArrayOf(3_000L, 7_000L, 14_000L, 25_000L, 45_000L)
 
         for (iter in 0 until maxIterations) {
             val selected = keyManager.selectBestKey(modelId, triedIds)
@@ -1310,9 +1313,10 @@ class GeminiApiClient(
                     (lastException as GeminiApiException).httpCode >= 500 &&
                     serverBackoffPasses < maxServerBackoffPasses
                 ) {
+                    val baseDelay = backoffScheduleMs[serverBackoffPasses.coerceIn(0, backoffScheduleMs.lastIndex)]
                     serverBackoffPasses++
-                    val backoffMs = (1400L * serverBackoffPasses) + Random.nextLong(150L, 550L)
-                    onStatusUpdate?.invoke("ضغط مؤقت على الخادم — محاولة تلقائية (${serverBackoffPasses}/$maxServerBackoffPasses)...")
+                    val backoffMs = baseDelay + Random.nextLong(300L, 1200L)
+                    onStatusUpdate?.invoke("تعذّر الرد بسبب ضغط الخادم — سأحاول مجدداً خلال ${backoffMs / 1000L}ث (محاولة $serverBackoffPasses من $maxServerBackoffPasses)...")
                     delay(backoffMs)
                     triedIds.clear()
                     continue
@@ -1332,17 +1336,18 @@ class GeminiApiClient(
                 if (e.httpCode >= 500) {
                     serverOverloadCount++
                     if (serverOverloadCount >= minOf(allKeysCount, 3) && serverBackoffPasses < maxServerBackoffPasses) {
+                        val baseDelay = backoffScheduleMs[serverBackoffPasses.coerceIn(0, backoffScheduleMs.lastIndex)]
                         serverBackoffPasses++
                         serverOverloadCount = 0
-                        val backoffMs = (1400L * serverBackoffPasses) + Random.nextLong(150L, 550L)
-                        onStatusUpdate?.invoke("النموذج يشهد ضغطاً مؤقتاً — إعادة المحاولة (${serverBackoffPasses}/$maxServerBackoffPasses)...")
+                        val backoffMs = baseDelay + Random.nextLong(300L, 1200L)
+                        onStatusUpdate?.invoke("تعذّر الرد بسبب ضغط على السيرفر (${e.httpCode}) — سأعيد المحاولة خلال ${backoffMs / 1000L}ث (محاولة $serverBackoffPasses من $maxServerBackoffPasses)...")
                         delay(backoffMs)
                         triedIds.clear()
                         continue
                     } else if (serverOverloadCount >= minOf(allKeysCount, 3) && serverBackoffPasses >= maxServerBackoffPasses) {
                         break
                     } else {
-                        delay(Random.nextLong(350L, 650L))
+                        delay(Random.nextLong(500L, 1100L))
                         continue
                     }
                 }
@@ -1351,9 +1356,31 @@ class GeminiApiClient(
                 if (!shouldRotate) {
                     return Result.failure(e)
                 }
-                delay(100L)
+                delay(150L)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 lastException = e
+                val lower = (e.message ?: e.javaClass.simpleName).lowercase()
+                val isNetDrop = lower.contains("timeout") ||
+                    lower.contains("unable to resolve") ||
+                    lower.contains("reset") ||
+                    lower.contains("eof") ||
+                    lower.contains("broken pipe") ||
+                    lower.contains("connect") ||
+                    lower.contains("network") ||
+                    lower.contains("ssl") ||
+                    lower.contains("socket") ||
+                    e is java.io.IOException
+                if (isNetDrop && networkBackoffPasses < maxNetworkBackoffPasses) {
+                    val baseDelay = backoffScheduleMs[networkBackoffPasses.coerceIn(0, backoffScheduleMs.lastIndex)]
+                    networkBackoffPasses++
+                    val backoffMs = baseDelay + Random.nextLong(300L, 1200L)
+                    onStatusUpdate?.invoke("ضعف أو انقطاع في الإنترنت — سأعيد الاتصال خلال ${backoffMs / 1000L}ث (محاولة $networkBackoffPasses من $maxNetworkBackoffPasses)...")
+                    delay(backoffMs)
+                    triedIds.remove(selected.id)
+                    continue
+                }
                 return Result.failure(e)
             }
         }
