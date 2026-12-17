@@ -5,7 +5,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
 import com.yahea.bot.automation.AgentEngine
+import com.yahea.bot.automation.MemoryAndTaskEngine
+import com.yahea.bot.automation.PyodidePythonEngine
 import com.yahea.bot.automation.TerminalWorkspaceExecutor
+import com.yahea.bot.automation.WorkspaceToolExecutor
 import com.yahea.bot.data.BotDatabase
 import com.yahea.bot.data.BotEntity
 import com.yahea.bot.data.ThinkingLevelOption
@@ -124,6 +127,9 @@ class AppContainer(val app: Application) {
     val keyManager: SmartKeyManager by lazy { SmartKeyManager(database.apiKeyDao()) }
     val googleSearcher: GoogleWebViewSearcher by lazy { GoogleWebViewSearcher(app, json) }
     val terminalExecutor: TerminalWorkspaceExecutor by lazy { TerminalWorkspaceExecutor(app) }
+    val workspaceTools: WorkspaceToolExecutor by lazy { WorkspaceToolExecutor(app, json, okHttpClient) }
+    val pyodideEngine: PyodidePythonEngine by lazy { PyodidePythonEngine(app, json) }
+    val memoryAndTaskEngine: MemoryAndTaskEngine by lazy { MemoryAndTaskEngine(app, database, json) }
 
     val geminiClient: GeminiApiClient by lazy {
         GeminiApiClient(
@@ -144,6 +150,9 @@ class AppContainer(val app: Application) {
             geminiClient = geminiClient,
             voiceManager = voiceManager,
             terminalExecutor = terminalExecutor,
+            workspaceTools = workspaceTools,
+            pyodideEngine = pyodideEngine,
+            memoryAndTaskEngine = memoryAndTaskEngine,
             googleSearcher = googleSearcher,
             json = json
         )
@@ -151,7 +160,6 @@ class AppContainer(val app: Application) {
 
     fun ensureDefaults() {
         applicationScope.launch {
-            // إعادة تنشيط المفاتيح العالقة من النسخة السابقة لمرة واحدة عند التحديث
             if (prefs.getInt("key_health_fix_v3", 0) < 1) {
                 keyManager.resetAllCooldowns()
                 prefs.edit().putInt("key_health_fix_v3", 1).apply()
@@ -163,14 +171,12 @@ class AppContainer(val app: Application) {
                 botDao.upsert(
                     BotEntity(
                         id = "default-monolith-agent",
-                        name = "Monolith AI • الوكيل الشامل",
-                        description = "مساعد ذكي متكامل مع أدوات AI Studio والطرفية وبحث جوجل العالمي والتحكم بالهاتف",
+                        name = "Monolith AI • الوكيل الهندسي الشامل",
+                        description = "مساعد ذكي متكامل مع Python 3، مختبر WebView، TypeScript، SQLite، الذاكرة الدائمة، GitHub، والتحكم بالهاتف",
                         systemPrompt = """
-                            أنت Monolith، مساعد ذكاء اصطناعي احترافي فائق الذكاء تعمل على هاتف Android 13 (Realme GT Master Edition).
-                            تمتلك كامل قدرات التطوير والإنتاجية: التحكم بالهاتف لحظياً كالإنسان، البحث عبر محرك جوجل العالمي، الطرفية الحقيقية (Shell)، تنفيذ أكواد JavaScript، مساحة عمل ملفات المشاريع، توليد الصور، وإنشاء الملفات وصفحات الويب.
-                            تحدث باللغة العربية الفصحى أو الواضحة، وإذا طلب المستخدم مهمة على الهاتف أو في البرمجة فابدأ فوراً باستخدام الأدوات المناسبة ولا تكتفِ بالكلام.
-                            عند كتابة أي كود برمجي أو صفحة HTML ضعها دائماً داخل كتلة كود Markdown محددة اللغة (مثل ```html أو ```js).
-                            وعند إتمام أي مهمة اشرح للمستخدم بالضبط ما حدث وما الخطوات التي نفذتها والنتائج.
+                            أنت Monolith، وكيل هندسة برمجيات وذكاء اصطناعي احترافي تعمل على هاتف Android 13 (Realme GT Master Edition).
+                            تمتلك ترسانة كاملة: Python 3 العلمي (NumPy/Pandas/SymPy/Matplotlib)، اختبار صفحات الويب البصري عبر WebView، الطرفية المستمرة + العمليات الخلفية، TypeScript، تعديل الملفات الدقيق بالباتش، البحث بـ Grep، إدارة الإصدارات المحلية وGitHub، SQLite، قراءة PDF/DOCX/XLSX، الذاكرة الدائمة FTS4، الوكلاء الفرعيين، البحث المتقدم، والتحكم الكامل بالهاتف.
+                            تحدث باللغة العربية الواضحة، ونفّذ المهام عملياً بالأدوات مباشرة، واختبر أكوادك وصفحات الويب قبل تسليمها للمستخدم.
                         """.trimIndent(),
                         modelId = "gemini-3.8-flash",
                         thinkingSupportType = ThinkingSupportType.LEVEL.name,
@@ -180,6 +186,7 @@ class AppContainer(val app: Application) {
                         contextTokenLimit = 1_000_000,
                         webSearchEnabled = true,
                         phoneControlEnabled = true,
+                        codingToolsEnabled = true,
                         liveVisionEnabled = false,
                         voiceRepliesEnabled = true,
                         createdAt = now,
