@@ -13,7 +13,6 @@ import com.yahea.bot.data.GroundingSource
 import com.yahea.bot.data.PendingAttachment
 import com.yahea.bot.data.ToolExecutionLog
 import com.yahea.bot.network.GeminiApiClient
-import com.yahea.bot.network.GeminiApiException
 import com.yahea.bot.network.GeminiGenerationResult
 import com.yahea.bot.network.GoogleWebViewSearcher
 import com.yahea.bot.utils.FileUtils
@@ -486,8 +485,6 @@ class AgentEngine(
             toolLogsForCheckpoint = accumulatedToolLogs
             contentsForCheckpoint = contentsMutable
 
-            var activeModelId = bot.modelId
-            var fallbackNoticeAdded = false
             var finalAnswerText = resumedCheckpoint?.get("answer")?.jsonPrimitive?.content.orEmpty()
             answerForCheckpoint = finalAnswerText
             var lastRawParts = "[]"
@@ -511,31 +508,15 @@ class AgentEngine(
 
                 val compactedContents = compactAndPruneWorkingContext(contentsMutable, accumulatedToolLogs)
                 val priorThoughts = accumulatedThoughts.toString()
-                val activeBotForStep = if (activeModelId == bot.modelId) bot else bot.copy(modelId = activeModelId)
 
-                val (turn, usedModelId) = executeStepWithSmartRecovery(
-                    bot = activeBotForStep,
+                val turn = executeStepWithSmartRecovery(
+                    bot = bot,
                     contents = compactedContents,
                     functionDeclarations = functionDeclarations,
                     priorThoughts = priorThoughts,
                     alreadyWrittenAnswer = "",
                     systemInstructionText = staticSystemPrompt
                 )
-
-                if (!usedModelId.equals(activeModelId, ignoreCase = true)) {
-                    activeModelId = usedModelId
-                    if (!fallbackNoticeAdded) {
-                        fallbackNoticeAdded = true
-                        accumulatedToolLogs.add(
-                            ToolExecutionLog(
-                                toolName = "auto_fallback",
-                                summary = "تحويل تلقائي إلى ($usedModelId) بسبب الضغط المؤقت على (${bot.modelId})",
-                                success = true
-                            )
-                        )
-                        _state.value = _state.value.copy(liveToolLogs = accumulatedToolLogs.toList())
-                    }
-                }
 
                 _state.value = _state.value.copy(lastUsedKeyLabel = turn.usedKeyLabel)
 
@@ -563,9 +544,8 @@ class AgentEngine(
                         continue
                     }
 
-                    val activeBotForCont = if (activeModelId == bot.modelId) bot else bot.copy(modelId = activeModelId)
                     finalAnswerText = completeLongOrInterruptedAnswer(
-                        bot = activeBotForCont,
+                        bot = bot,
                         baseContents = compactedContents,
                         firstTurn = turn,
                         accumulatedThoughts = accumulatedThoughts,
@@ -755,7 +735,7 @@ class AgentEngine(
         priorThoughts: String,
         alreadyWrittenAnswer: String,
         systemInstructionText: String
-    ): Pair<GeminiGenerationResult, String> {
+    ): GeminiGenerationResult {
         val primaryRes = executeSingleModelWithNetworkRetry(
             bot = bot,
             contents = contents,
@@ -766,31 +746,10 @@ class AgentEngine(
         )
 
         if (primaryRes.isSuccess) {
-            return primaryRes.getOrThrow() to bot.modelId
+            return primaryRes.getOrThrow()
         }
 
-        val primaryErr = primaryRes.exceptionOrNull()
-        if (isFallbackEligibleError(primaryErr)) {
-            val fallbackModels = buildFallbackModelChain(bot.modelId)
-            for (altModel in fallbackModels) {
-                updateLiveStatus("تعذّر الرد من ${bot.modelId.removePrefix("models/")} — سأحاول الآن عبر النموذج البديل $altModel...", isThinking = true)
-                val altBot = bot.copy(modelId = altModel)
-                val altRes = executeSingleModelWithNetworkRetry(
-                    bot = altBot,
-                    contents = contents,
-                    functionDeclarations = functionDeclarations,
-                    priorThoughts = priorThoughts,
-                    alreadyWrittenAnswer = alreadyWrittenAnswer,
-                    systemInstructionText = systemInstructionText,
-                    maxTransientNetRetries = 1
-                )
-                if (altRes.isSuccess) {
-                    return altRes.getOrThrow() to altModel
-                }
-            }
-        }
-
-        throw (primaryErr ?: IllegalStateException("فشل الاتصال بالخادم"))
+        throw (primaryRes.exceptionOrNull() ?: IllegalStateException("فشل الاتصال بالخادم"))
     }
 
     private suspend fun executeSingleModelWithNetworkRetry(
@@ -854,74 +813,6 @@ class AgentEngine(
             delay(waitMs)
         }
         return Result.failure(lastErr ?: IllegalStateException("فشل الاتصال بالشبكة"))
-    }
-
-    private fun isFallbackEligibleError(err: Throwable?): Boolean {
-        if (err == null) return false
-        val code = (err as? GeminiApiException)?.httpCode ?: 0
-        if (code == 503 || code == 500 || code == 502 || code == 504 || code == 429) return true
-        val lower = err.message.orEmpty().lowercase()
-        return lower.contains("high demand") ||
-            lower.contains("unavailable") ||
-            lower.contains("overloaded") ||
-            lower.contains("limit: 0") ||
-            lower.contains("طلبًا مرتفعًا") ||
-            lower.contains("ضغطاً مؤقتاً") ||
-            lower.contains("429") ||
-            lower.contains("503")
-    }
-
-    private suspend fun buildFallbackModelChain(primaryModelId: String): List<String> {
-        val primaryClean = primaryModelId.removePrefix("models/").trim()
-        val catalog = runCatching { database.geminiModelDao().getAllOnce() }.getOrDefault(emptyList())
-        val catalogIds = catalog.map { it.modelId.removePrefix("models/") }
-
-        val preferredFreeModels = listOf(
-            "gemini-3.8-flash",
-            "gemini-4-hydrogen",
-            "gemini-3.6-flash",
-            "gemini-3-flash-preview",
-            "gemini-3.5-flash-lite",
-            "gemini-3.1-flash-lite"
-        )
-
-        val result = mutableListOf<String>()
-
-        if (catalogIds.isNotEmpty()) {
-            for (pref in preferredFreeModels) {
-                if (!pref.equals(primaryClean, ignoreCase = true)) {
-                    val match = catalogIds.firstOrNull { it.equals(pref, ignoreCase = true) }
-                    if (match != null) result.add(match)
-                }
-            }
-            for (id in catalogIds) {
-                val low = id.lowercase()
-                if (!id.equals(primaryClean, ignoreCase = true) &&
-                    result.none { it.equals(id, ignoreCase = true) } &&
-                    (low.contains("flash") || low.contains("hydrogen")) &&
-                    !low.contains("image") &&
-                    !low.contains("-tts") &&
-                    !low.contains("live") &&
-                    !low.contains("transcribe") &&
-                    !low.contains("embedding") &&
-                    !low.contains("robotics") &&
-                    !low.contains("gemini-2.0") &&
-                    !low.contains("gemini-2.5")
-                ) {
-                    result.add(id)
-                }
-            }
-        }
-
-        if (result.isEmpty()) {
-            for (pref in preferredFreeModels) {
-                if (!pref.equals(primaryClean, ignoreCase = true)) {
-                    result.add(pref)
-                }
-            }
-        }
-
-        return result.distinct().take(3)
     }
 
     private suspend fun completeLongOrInterruptedAnswer(
