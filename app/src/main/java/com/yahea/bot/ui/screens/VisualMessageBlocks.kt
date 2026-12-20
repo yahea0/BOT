@@ -9,7 +9,6 @@ import android.graphics.Typeface
 import android.view.ViewGroup
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -76,7 +75,6 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import com.yahea.bot.ui.theme.GlassContainer
 import com.yahea.bot.ui.theme.GlassSecondaryButton
 import com.yahea.bot.ui.theme.MonoColors
 import com.yahea.bot.utils.FileUtils
@@ -85,10 +83,8 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
-import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.floatOrNull
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.util.Locale
@@ -98,7 +94,6 @@ import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.roundToInt
 import kotlin.math.sin
-import kotlin.math.sqrt
 import android.graphics.Canvas as AndroidCanvas
 import android.graphics.Color as AndroidColor
 import android.graphics.Paint as AndroidPaint
@@ -457,7 +452,6 @@ private fun TableContentView(
     val colCount = maxOf(headers.size, rows.maxOfOrNull { it.size } ?: 0).coerceAtLeast(1)
 
     Column(modifier = modifier.horizontalScroll(hScroll)) {
-        // الرأس
         Row(modifier = Modifier.background(Color(0x287CE8FF))) {
             for (c in 0 until colCount) {
                 val cellText = headers.getOrNull(c).orEmpty()
@@ -480,7 +474,6 @@ private fun TableContentView(
             }
         }
         HorizontalDivider(color = MonoColors.BorderSoft, thickness = 1.dp)
-        // الصفوف
         rows.forEachIndexed { rIdx, row ->
             val bg = if (rIdx % 2 == 1) Color(0x0DFFFFFF) else Color.Transparent
             Row(modifier = Modifier.background(bg)) {
@@ -544,7 +537,7 @@ private fun parseChartSpec(rawJson: String): ChartSpec? {
             val sName = so["name"].asStr("سلسلة ${idx + 1}")
             val vals = (so["values"] as? JsonArray ?: so["data"] as? JsonArray)
                 ?.mapNotNull { it.asFloatOrNull() }.orEmpty()
-            val col = parseColorSafe(so["color"]?.asStr(), CHART_PALETTE[idx % CHART_PALETTE.size])
+            val col = parseColorSafe(so["color"].asStr(), CHART_PALETTE[idx % CHART_PALETTE.size])
             if (vals.isNotEmpty()) seriesList.add(ChartSeries(sName, vals, col))
         }
     }
@@ -564,7 +557,7 @@ private fun parseChartSpec(rawJson: String): ChartSpec? {
         rawItems.forEachIndexed { i, el ->
             if (el is JsonObject) {
                 allNumbers = false
-                val lbl = el["label"].asStr(el["name"].asStr("#${i + 1}"))
+                val lbl = el["label"].asStr().ifBlank { el["name"].asStr("#${i + 1}") }
                 val v = el["value"].asFloatOrNull() ?: el["y"].asFloatOrNull() ?: 0f
                 if (labels.size <= i) labels.add(lbl)
                 vals.add(v)
@@ -727,7 +720,6 @@ private fun drawChartOnNativeCanvas(canvas: AndroidCanvas, w: Float, h: Float, s
                 valuePaint.textSize = 20f * scaleFactor
                 canvas.drawText(fmtNum(total) + spec.unit, cx, cy + 6f * scaleFactor, valuePaint)
             }
-            // وسيلة الإيضاح (Legend)
             val legX = w * 0.62f
             var legY = topPad + 24f * scaleFactor
             val rowH = 26f * scaleFactor
@@ -854,7 +846,6 @@ private fun drawChartOnNativeCanvas(canvas: AndroidCanvas, w: Float, h: Float, s
         }
 
         else -> {
-            // bar, line, area
             val legendH = if (spec.series.size > 1) 24f * scaleFactor else 0f
             val padL = 62f * scaleFactor
             val padR = 24f * scaleFactor
@@ -926,7 +917,6 @@ private fun drawChartOnNativeCanvas(canvas: AndroidCanvas, w: Float, h: Float, s
                     }
                 }
             } else {
-                // vertical bars
                 val sCount = spec.series.size.coerceAtLeast(1)
                 val groupW = slotW * 0.72f
                 val barW = (groupW / sCount).coerceAtLeast(6f)
@@ -995,7 +985,7 @@ private fun parseGeometrySpec(rawJson: String): GeometrySpec? {
         title = root["title"].asStr("رسم هندسي"),
         width = (root["width"].asFloatOrNull() ?: 400f).coerceAtLeast(100f),
         height = (root["height"].asFloatOrNull() ?: 300f).coerceAtLeast(100f),
-        background = parseColorSafe(root["background"]?.asStr(), AndroidColor.parseColor("#0B0E14")),
+        background = parseColorSafe(root["background"].asStr(), AndroidColor.parseColor("#0B0E14")),
         showGrid = root["showGrid"]?.jsonPrimitive?.booleanOrNull ?: true,
         showAxes = root["showAxes"]?.jsonPrimitive?.booleanOrNull ?: false,
         shapes = shapes
@@ -1115,7 +1105,8 @@ private fun drawGeometryOnNativeCanvas(canvas: AndroidCanvas, viewW: Float, view
     }
 
     fun makeStroke(obj: JsonObject, fallbackCol: Int): AndroidPaint {
-        val col = parseColorSafe(obj["stroke"]?.asStr(obj["color"]?.asStr("")), fallbackCol)
+        val strokeRaw = obj["stroke"].asStr().ifBlank { obj["color"].asStr() }
+        val col = parseColorSafe(strokeRaw, fallbackCol)
         val sw = (obj["strokeWidth"].asFloatOrNull() ?: 2.4f) * s.coerceIn(0.6f, 2.2f)
         val dashed = obj["dashed"]?.jsonPrimitive?.booleanOrNull == true
         return AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
@@ -1127,7 +1118,7 @@ private fun drawGeometryOnNativeCanvas(canvas: AndroidCanvas, viewW: Float, view
     }
 
     fun makeFill(obj: JsonObject): AndroidPaint? {
-        val rawFill = obj["fill"]?.asStr().orEmpty()
+        val rawFill = obj["fill"].asStr()
         if (rawFill.isBlank() || rawFill.equals("none", true) || rawFill.equals("transparent", true)) return null
         val col = parseColorSafe(rawFill, AndroidColor.TRANSPARENT)
         if (col == AndroidColor.TRANSPARENT) return null
@@ -1140,10 +1131,10 @@ private fun drawGeometryOnNativeCanvas(canvas: AndroidCanvas, viewW: Float, view
     }
 
     fun drawLabel(obj: JsonObject, cx: Float, cy: Float) {
-        val lbl = obj["label"]?.asStr().orEmpty()
+        val lbl = obj["label"].asStr()
         if (lbl.isBlank()) return
         val lp = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
-            color = parseColorSafe(obj["labelColor"]?.asStr(), AndroidColor.WHITE)
+            color = parseColorSafe(obj["labelColor"].asStr(), AndroidColor.WHITE)
             textSize = (obj["fontSize"].asFloatOrNull() ?: 14f) * s.coerceIn(0.85f, 1.8f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             textAlign = AndroidPaint.Align.CENTER
@@ -1220,9 +1211,12 @@ private fun drawGeometryOnNativeCanvas(canvas: AndroidCanvas, viewW: Float, view
                     canvas.drawPath(p, strokeP)
                     drawLabel(o, tx((pts[0].first + pts[1].first + pts[2].first) / 3f), ty((pts[0].second + pts[1].second + pts[2].second) / 3f))
                 } else {
-                    val x1 = tx(o["x1"].asFloatOrNull() ?: 120f); val y1 = ty(o["y1"].asFloatOrNull() ?: 220f)
-                    val x2 = tx(o["x2"].asFloatOrNull() ?: 280f); val y2 = ty(o["y2"].asFloatOrNull() ?: 220f)
-                    val x3 = tx(o["x3"].asFloatOrNull() ?: 200f); val y3 = ty(o["y3"].asFloatOrNull() ?: 70f)
+                    val x1 = tx(o["x1"].asFloatOrNull() ?: 120f)
+                    val y1 = ty(o["y1"].asFloatOrNull() ?: 220f)
+                    val x2 = tx(o["x2"].asFloatOrNull() ?: 280f)
+                    val y2 = ty(o["y2"].asFloatOrNull() ?: 220f)
+                    val x3 = tx(o["x3"].asFloatOrNull() ?: 200f)
+                    val y3 = ty(o["y3"].asFloatOrNull() ?: 70f)
                     p.moveTo(x1, y1); p.lineTo(x2, y2); p.lineTo(x3, y3); p.close()
                     if (fillP != null) canvas.drawPath(p, fillP)
                     canvas.drawPath(p, strokeP)
@@ -1314,8 +1308,9 @@ private fun drawGeometryOnNativeCanvas(canvas: AndroidCanvas, viewW: Float, view
                 val cx = tx(o["x"].asFloatOrNull() ?: spec.width / 2f)
                 val cy = ty(o["y"].asFloatOrNull() ?: spec.height / 2f)
                 val r = (o["r"].asFloatOrNull() ?: 5f) * s.coerceIn(0.8f, 1.8f)
+                val dotColorRaw = o["color"].asStr().ifBlank { o["fill"].asStr() }
                 val dp = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
-                    color = parseColorSafe(o["color"]?.asStr(o["fill"]?.asStr("")), AndroidColor.WHITE)
+                    color = parseColorSafe(dotColorRaw, AndroidColor.WHITE)
                 }
                 canvas.drawCircle(cx, cy, r, dp)
                 drawLabel(o, cx, cy - r - 10f)
@@ -1324,9 +1319,9 @@ private fun drawGeometryOnNativeCanvas(canvas: AndroidCanvas, viewW: Float, view
             "text" -> {
                 val cx = tx(o["x"].asFloatOrNull() ?: spec.width / 2f)
                 val cy = ty(o["y"].asFloatOrNull() ?: spec.height / 2f)
-                val txt = o["text"].asStr(o["label"].asStr(""))
+                val txt = o["text"].asStr().ifBlank { o["label"].asStr() }
                 val tp = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
-                    color = parseColorSafe(o["color"]?.asStr(), AndroidColor.WHITE)
+                    color = parseColorSafe(o["color"].asStr(), AndroidColor.WHITE)
                     textSize = (o["fontSize"].asFloatOrNull() ?: 16f) * s.coerceIn(0.85f, 2f)
                     typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
                     textAlign = when (o["align"].asStr("center").lowercase(Locale.US)) {
@@ -1524,7 +1519,6 @@ private fun drawMermaidOnNativeCanvas(canvas: AndroidCanvas, w: Float, h: Float,
         }
     }
 
-    // flowchart / graph
     val isHoriz = header.contains(" lr") || header.contains(" rl")
     val nodes = linkedMapOf<String, MNode>()
     val edges = mutableListOf<MEdge>()
@@ -1582,7 +1576,6 @@ private fun drawMermaidOnNativeCanvas(canvas: AndroidCanvas, w: Float, h: Float,
         return
     }
 
-    // حساب الطبقات (BFS)
     val inDeg = nodes.keys.associateWith { 0 }.toMutableMap()
     val adj = nodes.keys.associateWith { mutableListOf<String>() }
     edges.forEach { e ->
@@ -1622,7 +1615,6 @@ private fun drawMermaidOnNativeCanvas(canvas: AndroidCanvas, w: Float, h: Float,
         }
     }
 
-    // رسم الأسهم أولاً
     edges.forEach { e ->
         val rf = pos[e.from] ?: return@forEach
         val rt = pos[e.to] ?: return@forEach
@@ -1647,7 +1639,6 @@ private fun drawMermaidOnNativeCanvas(canvas: AndroidCanvas, w: Float, h: Float,
         }
     }
 
-    // رسم العقد
     val fillP = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply { color = AndroidColor.parseColor("#182030") }
     val borderP = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply { color = AndroidColor.parseColor("#7CE8FF"); strokeWidth = 2f; style = AndroidPaint.Style.STROKE }
     val txtP = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply { color = AndroidColor.WHITE; textSize = 14f; typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD); textAlign = AndroidPaint.Align.CENTER }
