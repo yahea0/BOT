@@ -109,7 +109,12 @@ data class MemoryEntity(
     val tags: String = "",
     val importance: Int = 5,
     val createdAtMs: Long = System.currentTimeMillis(),
-    val updatedAtMs: Long = System.currentTimeMillis()
+    val updatedAtMs: Long = System.currentTimeMillis(),
+    val attachmentPath: String? = null,
+    val attachmentName: String? = null,
+    val attachmentMime: String? = null,
+    val attachmentSize: Long = 0L,
+    val attachmentIsImage: Boolean = false
 )
 
 @Entity(
@@ -124,6 +129,27 @@ data class TaskPlanEntity(
     val status: String = "active",
     val createdAtMs: Long = System.currentTimeMillis(),
     val updatedAtMs: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "scheduled_tasks",
+    indices = [Index(value = ["enabled", "nextRunAtMs"])]
+)
+data class ScheduledTaskEntity(
+    @PrimaryKey val id: String,
+    val botId: String,
+    val title: String,
+    val prompt: String,
+    val intervalMinutes: Int,
+    val isOneShot: Boolean = false,
+    val enabled: Boolean = true,
+    val sendNotification: Boolean = true,
+    val speakOutLoud: Boolean = false,
+    val lastRunAtMs: Long = 0L,
+    val nextRunAtMs: Long = 0L,
+    val runCount: Int = 0,
+    val lastStatus: String = "مجدولة",
+    val createdAtMs: Long = System.currentTimeMillis()
 )
 
 @Dao
@@ -203,6 +229,21 @@ interface ChatMessageDao {
     @Query("SELECT * FROM chat_messages WHERE botId = :botId ORDER BY timestampMs ASC")
     suspend fun getForBotOnce(botId: String): List<ChatMessageEntity>
 
+    @Query("SELECT * FROM chat_messages WHERE id = :messageId LIMIT 1")
+    suspend fun getById(messageId: String): ChatMessageEntity?
+
+    @Query("UPDATE chat_messages SET attachmentsJson = :attachmentsJson WHERE id = :messageId")
+    suspend fun updateAttachmentsJson(messageId: String, attachmentsJson: String)
+
+    @Query("""
+        SELECT * FROM chat_messages
+        WHERE (:botId = '' OR botId = :botId)
+          AND text LIKE '%' || :query || '%'
+        ORDER BY timestampMs DESC
+        LIMIT :limit
+    """)
+    suspend fun searchAcrossChats(query: String, botId: String = "", limit: Int = 25): List<ChatMessageEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(message: ChatMessageEntity)
 
@@ -227,13 +268,19 @@ interface MemoryDao {
     @Query("SELECT * FROM memories WHERE LOWER(title) = LOWER(:title) LIMIT 1")
     suspend fun findByExactTitle(title: String): MemoryEntity?
 
+    @Query("SELECT * FROM memories WHERE importance >= :minImportance ORDER BY importance DESC, updatedAtMs DESC LIMIT :limit")
+    suspend fun getTopImportant(minImportance: Int = 8, limit: Int = 10): List<MemoryEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(memory: MemoryEntity): Long
 
     @Query("""
         SELECT * FROM memories
         WHERE (:category = '' OR LOWER(category) = LOWER(:category))
-          AND (title LIKE '%' || :query || '%' OR content LIKE '%' || :query || '%' OR tags LIKE '%' || :query || '%')
+          AND (title LIKE '%' || :query || '%'
+               OR content LIKE '%' || :query || '%'
+               OR tags LIKE '%' || :query || '%'
+               OR COALESCE(attachmentName, '') LIKE '%' || :query || '%')
         ORDER BY importance DESC, updatedAtMs DESC
         LIMIT :limit
     """)
@@ -269,6 +316,27 @@ interface TaskPlanDao {
     suspend fun deleteById(id: String)
 }
 
+@Dao
+interface ScheduledTaskDao {
+    @Query("SELECT * FROM scheduled_tasks ORDER BY enabled DESC, nextRunAtMs ASC")
+    fun observeAll(): Flow<List<ScheduledTaskEntity>>
+
+    @Query("SELECT * FROM scheduled_tasks ORDER BY enabled DESC, nextRunAtMs ASC")
+    suspend fun getAllOnce(): List<ScheduledTaskEntity>
+
+    @Query("SELECT * FROM scheduled_tasks WHERE enabled = 1 ORDER BY nextRunAtMs ASC")
+    suspend fun getEnabledOnce(): List<ScheduledTaskEntity>
+
+    @Query("SELECT * FROM scheduled_tasks WHERE id = :id LIMIT 1")
+    suspend fun getById(id: String): ScheduledTaskEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(task: ScheduledTaskEntity)
+
+    @Query("DELETE FROM scheduled_tasks WHERE id = :id")
+    suspend fun deleteById(id: String)
+}
+
 @Database(
     entities = [
         ApiKeyEntity::class,
@@ -276,9 +344,10 @@ interface TaskPlanDao {
         BotEntity::class,
         ChatMessageEntity::class,
         MemoryEntity::class,
-        TaskPlanEntity::class
+        TaskPlanEntity::class,
+        ScheduledTaskEntity::class
     ],
-    version = 4,
+    version = 5,
     exportSchema = false
 )
 abstract class BotDatabase : RoomDatabase() {
@@ -288,6 +357,7 @@ abstract class BotDatabase : RoomDatabase() {
     abstract fun chatMessageDao(): ChatMessageDao
     abstract fun memoryDao(): MemoryDao
     abstract fun taskPlanDao(): TaskPlanDao
+    abstract fun scheduledTaskDao(): ScheduledTaskDao
 
     companion object {
         @Volatile
@@ -343,13 +413,46 @@ abstract class BotDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `memories` ADD COLUMN `attachmentPath` TEXT")
+                db.execSQL("ALTER TABLE `memories` ADD COLUMN `attachmentName` TEXT")
+                db.execSQL("ALTER TABLE `memories` ADD COLUMN `attachmentMime` TEXT")
+                db.execSQL("ALTER TABLE `memories` ADD COLUMN `attachmentSize` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `memories` ADD COLUMN `attachmentIsImage` INTEGER NOT NULL DEFAULT 0")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `scheduled_tasks` (
+                        `id` TEXT NOT NULL,
+                        `botId` TEXT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `prompt` TEXT NOT NULL,
+                        `intervalMinutes` INTEGER NOT NULL,
+                        `isOneShot` INTEGER NOT NULL,
+                        `enabled` INTEGER NOT NULL,
+                        `sendNotification` INTEGER NOT NULL,
+                        `speakOutLoud` INTEGER NOT NULL,
+                        `lastRunAtMs` INTEGER NOT NULL,
+                        `nextRunAtMs` INTEGER NOT NULL,
+                        `runCount` INTEGER NOT NULL,
+                        `lastStatus` TEXT NOT NULL,
+                        `createdAtMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_scheduled_tasks_enabled_nextRunAtMs` ON `scheduled_tasks` (`enabled`, `nextRunAtMs`)")
+            }
+        }
+
         fun getInstance(context: Context): BotDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
                     context.applicationContext,
                     BotDatabase::class.java,
                     "monolith_bot.db"
-                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                     .fallbackToDestructiveMigration(true)
                     .build()
                     .also { INSTANCE = it }

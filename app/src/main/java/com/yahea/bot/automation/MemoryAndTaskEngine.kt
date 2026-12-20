@@ -9,6 +9,7 @@ import com.yahea.bot.data.BotDatabase
 import com.yahea.bot.data.MemoryEntity
 import com.yahea.bot.data.TaskPlanEntity
 import com.yahea.bot.data.TaskStepItem
+import com.yahea.bot.utils.FileUtils
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.sync.Mutex
@@ -49,7 +50,7 @@ class MemoryAndTaskEngine(
                 for (m in existing) {
                     db.execSQL(
                         "INSERT INTO memories_fts_idx(mem_id, category, title, content, tags) VALUES (?, ?, ?, ?, ?)",
-                        arrayOf(m.id.toString(), m.category, m.title, m.content, m.tags)
+                        arrayOf(m.id.toString(), m.category, m.title, "${m.content} ${m.attachmentName.orEmpty()}", m.tags)
                     )
                 }
             }
@@ -63,35 +64,97 @@ class MemoryAndTaskEngine(
         content: String,
         category: String = "fact",
         tags: String = "",
-        importance: Int = 5
+        importance: Int = 5,
+        existingId: Long? = null,
+        attachmentPath: String? = null,
+        attachmentName: String? = null,
+        attachmentMime: String? = null,
+        attachmentSize: Long = 0L,
+        attachmentIsImage: Boolean = false,
+        removeExistingAttachment: Boolean = false
     ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
-        if (title.isBlank() || content.isBlank()) {
-            return@withContext false to "العنوان والمحتوى مطلوبان لحفظ الذاكرة."
+        val cleanTitle = title.trim()
+        val cleanContent = content.trim()
+        val hasAttachment = !attachmentPath.isNullOrBlank()
+        if (cleanTitle.isBlank() && !hasAttachment) {
+            return@withContext false to "العنوان أو المرفق مطلوب لحفظ الذاكرة."
         }
+        val effectiveTitle = cleanTitle.ifBlank { attachmentName.orEmpty().ifBlank { "عنصر محفوظ" } }
+        val effectiveContent = cleanContent.ifBlank {
+            if (hasAttachment) "ملف محفوظ في خزنة الذاكرة: ${attachmentName.orEmpty()}" else effectiveTitle
+        }
+
         ensureFtsIndex()
 
         val now = System.currentTimeMillis()
         val dao = database.memoryDao()
-        val existing = dao.findByExactTitle(title.trim())
+        val existing = existingId?.let { dao.getById(it) } ?: dao.findByExactTitle(effectiveTitle)
+
+        // تنظيف الملف القديم فقط إذا استُبدل أو طُلب حذفه
+        if (existing != null && !existing.attachmentPath.isNullOrBlank()) {
+            val oldFile = File(existing.attachmentPath)
+            val replaced = removeExistingAttachment || (!attachmentPath.isNullOrBlank() && attachmentPath != existing.attachmentPath)
+            if (replaced && oldFile.absolutePath.startsWith(FileUtils.memoryVaultDir(context).absolutePath)) {
+                runCatching { oldFile.delete() }
+            }
+        }
+
+        val finalAttPath = when {
+            removeExistingAttachment -> null
+            !attachmentPath.isNullOrBlank() -> attachmentPath
+            else -> existing?.attachmentPath
+        }
+        val finalAttName = when {
+            removeExistingAttachment -> null
+            !attachmentPath.isNullOrBlank() -> attachmentName
+            else -> existing?.attachmentName
+        }
+        val finalAttMime = when {
+            removeExistingAttachment -> null
+            !attachmentPath.isNullOrBlank() -> attachmentMime
+            else -> existing?.attachmentMime
+        }
+        val finalAttSize = when {
+            removeExistingAttachment -> 0L
+            !attachmentPath.isNullOrBlank() -> attachmentSize
+            else -> existing?.attachmentSize ?: 0L
+        }
+        val finalAttIsImg = when {
+            removeExistingAttachment -> false
+            !attachmentPath.isNullOrBlank() -> attachmentIsImage
+            else -> existing?.attachmentIsImage ?: false
+        }
+
         val entity = if (existing != null) {
             existing.copy(
                 botId = botId,
                 category = category.trim().ifEmpty { existing.category },
-                content = content.trim(),
+                title = effectiveTitle,
+                content = effectiveContent,
                 tags = tags.trim().ifEmpty { existing.tags },
                 importance = importance.coerceIn(1, 10),
-                updatedAtMs = now
+                updatedAtMs = now,
+                attachmentPath = finalAttPath,
+                attachmentName = finalAttName,
+                attachmentMime = finalAttMime,
+                attachmentSize = finalAttSize,
+                attachmentIsImage = finalAttIsImg
             )
         } else {
             MemoryEntity(
                 botId = botId,
-                category = category.trim().ifEmpty { "fact" },
-                title = title.trim(),
-                content = content.trim(),
+                category = category.trim().ifEmpty { if (finalAttIsImg) "image" else if (finalAttPath != null) "file" else "fact" },
+                title = effectiveTitle,
+                content = effectiveContent,
                 tags = tags.trim(),
                 importance = importance.coerceIn(1, 10),
                 createdAtMs = now,
-                updatedAtMs = now
+                updatedAtMs = now,
+                attachmentPath = finalAttPath,
+                attachmentName = finalAttName,
+                attachmentMime = finalAttMime,
+                attachmentSize = finalAttSize,
+                attachmentIsImage = finalAttIsImg
             )
         }
 
@@ -101,10 +164,26 @@ class MemoryAndTaskEngine(
         db.execSQL("DELETE FROM memories_fts_idx WHERE mem_id = ?", arrayOf(effectiveId.toString()))
         db.execSQL(
             "INSERT INTO memories_fts_idx(mem_id, category, title, content, tags) VALUES (?, ?, ?, ?, ?)",
-            arrayOf(effectiveId.toString(), entity.category, entity.title, entity.content, entity.tags)
+            arrayOf(effectiveId.toString(), entity.category, entity.title, "${entity.content} ${entity.attachmentName.orEmpty()}", entity.tags)
         )
 
-        true to "تم حفظ الذاكرة الدائمة (#$effectiveId | ${entity.category}): ${entity.title}"
+        val attBadge = if (!finalAttName.isNullOrBlank()) " • مرفق: $finalAttName" else ""
+        true to "تم حفظ الذاكرة (#$effectiveId | ${entity.category}): ${entity.title}$attBadge"
+    }
+
+    suspend fun getTopImportantMemoriesPrompt(limit: Int = 8): String = withContext(Dispatchers.IO) {
+        val top = database.memoryDao().getTopImportant(minImportance = 8, limit = limit)
+        if (top.isEmpty()) return@withContext ""
+        buildString {
+            append("[ذكريات ومرفقات دائمة ذات أولوية عالية لدى المستخدم]\n")
+            top.forEach { m ->
+                append("• [#${m.id} | ${m.category}] ${m.title}: ${m.content.take(260)}")
+                if (!m.attachmentPath.isNullOrBlank()) {
+                    append(" [مرفق: ${m.attachmentName ?: File(m.attachmentPath).name} | المسار: ${m.attachmentPath}]")
+                }
+                append('\n')
+            }
+        }.trim()
     }
 
     suspend fun searchMemory(
@@ -172,6 +251,10 @@ class MemoryAndTaskEngine(
             buildString {
                 append("[#${m.id} | ${m.category} | أهمية ${m.importance}/10] ${m.title}\n")
                 append(m.content)
+                if (!m.attachmentPath.isNullOrBlank()) {
+                    val typeLabel = if (m.attachmentIsImage) "صورة" else "ملف"
+                    append("\nمرفق ($typeLabel): ${m.attachmentName ?: File(m.attachmentPath).name} (${FileUtils.formatFileSize(m.attachmentSize)}) | المسار: ${m.attachmentPath}")
+                }
                 if (m.tags.isNotBlank()) append("\nالوسوم: ${m.tags}")
             }
         }
@@ -180,12 +263,19 @@ class MemoryAndTaskEngine(
 
     suspend fun deleteMemory(id: Long): Pair<Boolean, String> = withContext(Dispatchers.IO) {
         ensureFtsIndex()
+        val existing = database.memoryDao().getById(id)
+        if (existing != null && !existing.attachmentPath.isNullOrBlank()) {
+            val f = File(existing.attachmentPath)
+            if (f.absolutePath.startsWith(FileUtils.memoryVaultDir(context).absolutePath)) {
+                runCatching { f.delete() }
+            }
+        }
         database.memoryDao().deleteById(id)
         database.openHelper.writableDatabase.execSQL(
             "DELETE FROM memories_fts_idx WHERE mem_id = ?",
             arrayOf(id.toString())
         )
-        true to "تم حذف الذاكرة رقم #$id بنجاح."
+        true to "تم حذف الذاكرة رقم #$id ومرفقها بنجاح."
     }
 
     suspend fun handleTaskTracker(
@@ -385,7 +475,7 @@ class MemoryAndTaskEngine(
 
             val isPureAudio = !hasVideo && (hasAudio || ext in setOf("mp3", "wav", "m4a", "ogg", "aac", "flac", "amr", "opus"))
             if (isPureAudio) {
-                if (file.length() <= 6_000_000L) {
+                if (file.length() <= 4_000_000L) {
                     val mime = when (ext) {
                         "mp3" -> "audio/mp3"
                         "wav" -> "audio/wav"
@@ -398,7 +488,7 @@ class MemoryAndTaskEngine(
                     inlineMedia.add(mime to b64)
                     sb.append("• تم إرفاق المقطع الصوتي مباشرة لتفريغه وتحليله سمعياً.")
                 } else {
-                    sb.append("• حجم المقطع الصوتي أكبر من 6MB؛ استخدم قصّ الصوت عبر الطرفية/أدوات الصوت لفحص مقاطع أصغر.")
+                    sb.append("• حجم المقطع الصوتي أكبر من 4MB؛ استخدم قصّ الصوت عبر FFmpeg في Termux لفحص مقاطع أصغر.")
                 }
             } else if (hasVideo && durationMs > 0) {
                 val frames = frameCount.coerceIn(1, 5)

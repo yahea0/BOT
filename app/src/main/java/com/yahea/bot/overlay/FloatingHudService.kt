@@ -83,8 +83,8 @@ class FloatingHudService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = dp(18)
-            y = dp(140)
+            x = dp(16)
+            y = dp(220)
         }
 
         val root = LinearLayout(this).apply {

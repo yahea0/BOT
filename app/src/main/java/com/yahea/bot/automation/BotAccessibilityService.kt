@@ -7,6 +7,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Path
@@ -28,7 +29,9 @@ import kotlin.coroutines.resume
 
 data class InstalledAppInfo(
     val appName: String,
-    val packageName: String
+    val packageName: String,
+    val isSystemApp: Boolean = false,
+    val isLaunchable: Boolean = true
 )
 
 data class CapturedNotification(
@@ -89,7 +92,7 @@ class BotAccessibilityService : AccessibilityService() {
                 if (last != null && last.packageName == pkg && last.title == title && last.text == body && now - last.timestampMs < 2000L) {
                     return
                 }
-                if (notificationBuffer.size >= 80) {
+                if (notificationBuffer.size >= 100) {
                     notificationBuffer.removeFirst()
                 }
                 notificationBuffer.addLast(
@@ -324,51 +327,10 @@ class BotAccessibilityService : AccessibilityService() {
         }
     }
 
-    fun openAppByName(query: String): String {
-        val clean = query.trim()
-        val directIntent = packageManager.getLaunchIntentForPackage(clean)
-        if (directIntent != null) {
-            directIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            startActivity(directIntent)
-            return "تم فتح الحزمة: $clean"
-        }
+    fun openAppByName(query: String): String = openAppByNameStatic(this, query)
 
-        val apps = getInstalledLaunchableApps()
-        val normalized = normalizeArabicAlias(clean)
-
-        val matched = apps.firstOrNull {
-            it.appName.equals(clean, ignoreCase = true) ||
-                it.appName.equals(normalized, ignoreCase = true)
-        } ?: apps.firstOrNull {
-            it.appName.contains(clean, ignoreCase = true) ||
-                it.appName.contains(normalized, ignoreCase = true) ||
-                it.packageName.contains(normalized, ignoreCase = true)
-        }
-
-        if (matched != null) {
-            val launch = packageManager.getLaunchIntentForPackage(matched.packageName)
-            if (launch != null) {
-                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                startActivity(launch)
-                return "تم فتح تطبيق: ${matched.appName} (${matched.packageName})"
-            }
-        }
-        return "لم أجد تطبيقاً باسم \"$query\" مثبتاً على الهاتف."
-    }
-
-    fun getInstalledLaunchableApps(): List<InstalledAppInfo> {
-        val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        val resolves = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            packageManager.queryIntentActivities(mainIntent, PackageManager.ResolveInfoFlags.of(0L))
-        } else {
-            @Suppress("DEPRECATION")
-            packageManager.queryIntentActivities(mainIntent, 0)
-        }
-        return resolves.mapNotNull { info ->
-            val pkg = info.activityInfo?.packageName ?: return@mapNotNull null
-            val label = info.loadLabel(packageManager)?.toString()?.trim() ?: pkg
-            InstalledAppInfo(appName = label, packageName = pkg)
-        }.distinctBy { it.packageName }.sortedBy { it.appName }
+    fun getInstalledLaunchableApps(includeSystem: Boolean = false): List<InstalledAppInfo> {
+        return queryInstalledApps(this, includeSystem)
     }
 
     fun dumpScreenHierarchyText(): String {
@@ -411,7 +373,7 @@ class BotAccessibilityService : AccessibilityService() {
             sb.append(" center=(${rect.centerX()},${rect.centerY()})\n")
 
             count++
-            if (count >= 95) break
+            if (count >= 100) break
         }
         return sb.toString()
     }
@@ -428,7 +390,7 @@ class BotAccessibilityService : AccessibilityService() {
         }
         val queue = ArrayDeque<AccessibilityNodeInfo>(roots)
         var visited = 0
-        while (queue.isNotEmpty() && visited < 400) {
+        while (queue.isNotEmpty() && visited < 420) {
             val current = queue.removeFirst()
             visited++
             result.add(current)
@@ -469,30 +431,6 @@ class BotAccessibilityService : AccessibilityService() {
         return x.coerceIn(2f, maxW) to y.coerceIn(2f, maxH)
     }
 
-    private fun normalizeArabicAlias(input: String): String {
-        return when (input.lowercase(Locale.ROOT)) {
-            "واتساب", "الواتساب", "واتس" -> "WhatsApp"
-            "يوتيوب", "اليوتيوب" -> "YouTube"
-            "انستغرام", "انستقرام" -> "Instagram"
-            "تيليجرام", "تليجرام" -> "Telegram"
-            "تيك توك", "تيكتوك" -> "TikTok"
-            "فيسبوك", "فيس بوك" -> "Facebook"
-            "اكس", "تويتر" -> "X"
-            "الاعدادات", "الإعدادات", "الضبط" -> "Settings"
-            "الكاميرا", "كاميرا" -> "Camera"
-            "الهاتف", "الاتصال" -> "Phone"
-            "الرسائل" -> "Messages"
-            "المعرض", "الصور" -> "Photos"
-            "كروم", "المتصفح" -> "Chrome"
-            "الخرائط", "خرائط جوجل" -> "Maps"
-            "جيميل" -> "Gmail"
-            "المتجر", "بلاي ستور", "متجر بلاي" -> "Play Store"
-            "المنبه", "الساعة" -> "Clock"
-            "الحاسبة", "الالة الحاسبة" -> "Calculator"
-            else -> input
-        }
-    }
-
     companion object {
         @Volatile
         private var activeInstance: BotAccessibilityService? = null
@@ -508,13 +446,147 @@ class BotAccessibilityService : AccessibilityService() {
         private val _currentPackage = MutableStateFlow("")
         val currentPackage: StateFlow<String> = _currentPackage.asStateFlow()
 
-        private val notificationBuffer = ArrayDeque<CapturedNotification>(80)
+        private val notificationBuffer = ArrayDeque<CapturedNotification>(100)
+
+        /**
+         * جلب جميع التطبيقات المثبتة بدقة عالية (يعمل حتى دون تفعيل خدمة إمكانية الوصول)
+         * يدمج استعلامات LAUNCHER مع getInstalledApplications لإظهار 100% من التطبيقات
+         */
+        fun queryInstalledApps(context: Context, includeSystem: Boolean = false): List<InstalledAppInfo> {
+            val pm = context.packageManager
+            val map = linkedMapOf<String, InstalledAppInfo>()
+
+            // 1) كل التطبيقات القابلة للتشغيل على الشاشة الرئيسية (بما فيها تطبيقات النظام الظاهرة مثل الكاميرا/يوتيوب/كروم)
+            val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+            val launchableResolves = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.queryIntentActivities(
+                    mainIntent,
+                    PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_ALL.toLong())
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                pm.queryIntentActivities(mainIntent, PackageManager.MATCH_ALL)
+            }
+
+            for (info in launchableResolves) {
+                val ai = info.activityInfo ?: continue
+                val pkg = ai.packageName ?: continue
+                val label = info.loadLabel(pm)?.toString()?.trim().orEmpty().ifBlank { pkg }
+                val isSys = (ai.applicationInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+                map[pkg] = InstalledAppInfo(
+                    appName = label,
+                    packageName = pkg,
+                    isSystemApp = isSys,
+                    isLaunchable = true
+                )
+            }
+
+            // 2) كل التطبيقات المثبتة الأخرى عبر getInstalledApplications (يظهر التطبيقات غير الموجودة في فئة LAUNCHER أو تطبيقات المستخدم الخلفية)
+            val installedApps = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getInstalledApplications(PackageManager.ApplicationInfoFlags.of(PackageManager.MATCH_UNINSTALLED_PACKAGES.toLong()))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getInstalledApplications(PackageManager.GET_META_DATA)
+            }
+
+            for (appInfo in installedApps) {
+                val pkg = appInfo.packageName ?: continue
+                if (map.containsKey(pkg)) continue
+                val isSys = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+                val isUpdatedSys = (appInfo.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
+                val hasLaunch = pm.getLaunchIntentForPackage(pkg) != null
+
+                if (includeSystem || !isSys || isUpdatedSys || hasLaunch) {
+                    val label = runCatching { pm.getApplicationLabel(appInfo).toString().trim() }
+                        .getOrDefault(pkg).ifBlank { pkg }
+                    map[pkg] = InstalledAppInfo(
+                        appName = label,
+                        packageName = pkg,
+                        isSystemApp = isSys && !isUpdatedSys,
+                        isLaunchable = hasLaunch
+                    )
+                }
+            }
+
+            return map.values.sortedWith(
+                compareByDescending<InstalledAppInfo> { it.isLaunchable }
+                    .thenBy { it.isSystemApp }
+                    .thenBy { it.appName.lowercase(Locale.ROOT) }
+            )
+        }
+
+        fun openAppByNameStatic(context: Context, query: String): String {
+            val pm = context.packageManager
+            val clean = query.trim()
+            val directIntent = pm.getLaunchIntentForPackage(clean)
+            if (directIntent != null) {
+                directIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                context.startActivity(directIntent)
+                return "تم فتح الحزمة: $clean"
+            }
+
+            val apps = queryInstalledApps(context, includeSystem = true)
+            val normalized = normalizeArabicAlias(clean)
+
+            val matched = apps.firstOrNull {
+                it.appName.equals(clean, ignoreCase = true) ||
+                    it.appName.equals(normalized, ignoreCase = true)
+            } ?: apps.firstOrNull {
+                it.isLaunchable && (
+                    it.appName.contains(clean, ignoreCase = true) ||
+                        it.appName.contains(normalized, ignoreCase = true) ||
+                        it.packageName.contains(normalized, ignoreCase = true)
+                    )
+            } ?: apps.firstOrNull {
+                it.appName.contains(clean, ignoreCase = true) ||
+                    it.packageName.contains(normalized, ignoreCase = true)
+            }
+
+            if (matched != null) {
+                val launch = pm.getLaunchIntentForPackage(matched.packageName)
+                if (launch != null) {
+                    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    context.startActivity(launch)
+                    return "تم فتح تطبيق: ${matched.appName} (${matched.packageName})"
+                }
+            }
+            return "لم أجد تطبيقاً باسم \"$query\" مثبتاً على الهاتف."
+        }
+
+        private fun normalizeArabicAlias(input: String): String {
+            return when (input.lowercase(Locale.ROOT)) {
+                "واتساب", "الواتساب", "واتس" -> "WhatsApp"
+                "يوتيوب", "اليوتيوب" -> "YouTube"
+                "انستغرام", "انستقرام" -> "Instagram"
+                "تيليجرام", "تليجرام", "تلغرام" -> "Telegram"
+                "تيك توك", "تيكتوك" -> "TikTok"
+                "فيسبوك", "فيس بوك" -> "Facebook"
+                "سناب", "سناب شات" -> "Snapchat"
+                "اكس", "تويتر" -> "X"
+                "الاعدادات", "الإعدادات", "الضبط" -> "Settings"
+                "الكاميرا", "كاميرا" -> "Camera"
+                "الهاتف", "الاتصال" -> "Phone"
+                "الرسائل" -> "Messages"
+                "المعرض", "الصور" -> "Photos"
+                "كروم", "المتصفح" -> "Chrome"
+                "الخرائط", "خرائط جوجل" -> "Maps"
+                "جيميل" -> "Gmail"
+                "المتجر", "بلاي ستور", "متجر بلاي" -> "Play Store"
+                "المنبه", "الساعة" -> "Clock"
+                "الحاسبة", "الالة الحاسبة" -> "Calculator"
+                "الملفات", "مدير الملفات" -> "Files"
+                "تيرمكس", "تيرميكس" -> "Termux"
+                "سبوتيفاي" -> "Spotify"
+                "ديسكورد" -> "Discord"
+                else -> input
+            }
+        }
 
         fun getCapturedNotifications(limit: Int = 20, packageFilter: String = ""): List<CapturedNotification> {
             synchronized(notificationBuffer) {
                 return notificationBuffer
                     .filter { packageFilter.isBlank() || it.packageName.contains(packageFilter, ignoreCase = true) }
-                    .takeLast(limit.coerceIn(1, 80))
+                    .takeLast(limit.coerceIn(1, 100))
                     .reversed()
             }
         }
@@ -562,12 +634,26 @@ class BotAccessibilityService : AccessibilityService() {
         ): Pair<Boolean, String> {
             return try {
                 val intent: Intent = when (actionType.lowercase()) {
-                    "url", "deep_link", "uri" -> {
-                        Intent(Intent.ACTION_VIEW, Uri.parse(target.trim()))
-                    }
+                    "url", "deep_link", "uri" -> Intent(Intent.ACTION_VIEW, Uri.parse(target.trim()))
                     "dial", "phone" -> {
                         val num = target.trim().removePrefix("tel:")
                         Intent(Intent.ACTION_DIAL, Uri.parse("tel:$num"))
+                    }
+                    "sms" -> {
+                        val num = target.trim().removePrefix("smsto:").removePrefix("sms:")
+                        Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:$num")).apply {
+                            if (extraText.isNotBlank()) putExtra("sms_body", extraText)
+                        }
+                    }
+                    "mailto", "email" -> {
+                        val mail = target.trim().removePrefix("mailto:")
+                        Intent(Intent.ACTION_SENDTO, Uri.parse("mailto:$mail")).apply {
+                            if (extraText.isNotBlank()) putExtra(Intent.EXTRA_SUBJECT, extraText)
+                        }
+                    }
+                    "geo", "map", "maps" -> {
+                        val q = if (target.startsWith("geo:")) target else "geo:0,0?q=${Uri.encode(target.trim())}"
+                        Intent(Intent.ACTION_VIEW, Uri.parse(q))
                     }
                     "share_text" -> {
                         val send = Intent(Intent.ACTION_SEND).apply {
@@ -600,9 +686,7 @@ class BotAccessibilityService : AccessibilityService() {
                             else -> Intent(Settings.ACTION_SETTINGS)
                         }
                     }
-                    else -> {
-                        Intent(Intent.ACTION_VIEW, Uri.parse(target.trim()))
-                    }
+                    else -> Intent(Intent.ACTION_VIEW, Uri.parse(target.trim()))
                 }
                 intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 context.startActivity(intent)

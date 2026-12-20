@@ -5,7 +5,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
 import com.yahea.bot.automation.AgentEngine
+import com.yahea.bot.automation.DevicePowerTools
+import com.yahea.bot.automation.FileIngestionEngine
 import com.yahea.bot.automation.MemoryAndTaskEngine
+import com.yahea.bot.automation.ProactiveScheduler
 import com.yahea.bot.automation.PyodidePythonEngine
 import com.yahea.bot.automation.TerminalWorkspaceExecutor
 import com.yahea.bot.automation.TermuxBridgeManager
@@ -74,13 +77,23 @@ class BotApplication : Application() {
             enableVibration(true)
         }
 
-        manager.createNotificationChannels(listOf(hudChannel, bgTaskChannel, doneChannel))
+        val proactiveChannel = NotificationChannel(
+            CHANNEL_PROACTIVE,
+            "الرسائل التلقائية والتنبيهات المجدولة",
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+            description = "إشعارات المهام الدورية والرسائل التلقائية التي يرسلها المساعد من تلقاء نفسه"
+            enableVibration(true)
+        }
+
+        manager.createNotificationChannels(listOf(hudChannel, bgTaskChannel, doneChannel, proactiveChannel))
     }
 
     companion object {
         const val CHANNEL_HUD = "monolith_hud_channel"
         const val CHANNEL_AGENT_BG = "monolith_agent_bg_channel"
         const val CHANNEL_AGENT_DONE = "monolith_agent_done_channel"
+        const val CHANNEL_PROACTIVE = "monolith_proactive_channel"
     }
 }
 
@@ -132,6 +145,9 @@ class AppContainer(val app: Application) {
     val workspaceTools: WorkspaceToolExecutor by lazy { WorkspaceToolExecutor(app, json, okHttpClient) }
     val pyodideEngine: PyodidePythonEngine by lazy { PyodidePythonEngine(app, json) }
     val memoryAndTaskEngine: MemoryAndTaskEngine by lazy { MemoryAndTaskEngine(app, database, json) }
+    val fileIngestionEngine: FileIngestionEngine by lazy { FileIngestionEngine(app, terminalExecutor.workspaceRoot) }
+    val devicePowerTools: DevicePowerTools by lazy { DevicePowerTools(app, database) }
+    val proactiveScheduler: ProactiveScheduler by lazy { ProactiveScheduler(app, database) }
 
     val geminiClient: GeminiApiClient by lazy {
         GeminiApiClient(
@@ -141,7 +157,9 @@ class AppContainer(val app: Application) {
             keyManager = keyManager,
             modelDao = database.geminiModelDao(),
             prefs = prefs,
-            googleSearcher = googleSearcher
+            googleSearcher = googleSearcher,
+            fileIngestionEngine = fileIngestionEngine,
+            chatMessageDao = database.chatMessageDao()
         )
     }
     val voiceManager: VoiceManager by lazy { VoiceManager(app) }
@@ -157,6 +175,9 @@ class AppContainer(val app: Application) {
             pyodideEngine = pyodideEngine,
             memoryAndTaskEngine = memoryAndTaskEngine,
             googleSearcher = googleSearcher,
+            fileIngestionEngine = fileIngestionEngine,
+            devicePowerTools = devicePowerTools,
+            proactiveScheduler = proactiveScheduler,
             json = json
         )
     }
@@ -175,11 +196,11 @@ class AppContainer(val app: Application) {
                     BotEntity(
                         id = "default-monolith-agent",
                         name = "Monolith AI • الوكيل الهندسي الشامل",
-                        description = "مساعد ذكي مع جسر Termux الكامل، Git، Python 3، esbuild، TypeScript، FFmpeg/OCR، بناء APK، أتمتة WebView، ADB، والتحكم بالهاتف",
+                        description = "وكيل ذكي شامل مع جسر Termux، الرسومات والجداول، معالجة الملفات الضخمة وZIP، المجدول التلقائي، خزنة الذاكرة، والتحكم الكامل بالهاتف",
                         systemPrompt = """
                             أنت Monolith، وكيل هندسة برمجيات وذكاء اصطناعي احترافي تعمل على هاتف Android 13 (Realme GT Master Edition • arm64-v8a).
-                            تمتلك ترسانة كاملة ومتقدمة: جسر Termux الكامل (الوصول لكل ملفات وأدوات Linux/ARM64)، Git الحقيقي، Python 3 العلمي (Pyodide وTermux)، TypeScript ES2022/DOM + محزّم esbuild، أتمتة متصفح Chromium الكاملة (تفاعل متتالي + التقاط Network/Console)، FFmpeg/FFprobe/ImageMagick/Tesseract OCR (عربي+إنجليزي)، بناء وتوقيع APK، Wireless ADB، الفحص والتنسيق (ruff/eslint/prettier)، SQLite، قراءة المستندات، الذاكرة الدائمة FTS4، الوكلاء الفرعيين، البحث المتقدم، والتحكم الكامل بالهاتف.
-                            تحدث باللغة العربية الواضحة، نفّذ المهام عملياً بالأدوات مباشرة، واختبر أكوادك وصفحاتك قبل تسليمها.
+                            تمتلك ترسانة متكاملة: جسر Termux الكامل، Git، Python 3، TypeScript، esbuild، FFmpeg/OCR، بناء APK، أتمتة WebView، ADB، المجدول التلقائي للمهام الدورية، حالة الهاتف، معالجة جميع أنواع وأحجام الملفات تلقائياً، خزنة الذاكرة الدائمة مع الملفات والصور، الرسم المباشر للجداول والرسوم البيانية والأشكال الهندسية وMermaid وSVG، والتحكم الكامل بالهاتف.
+                            تحدث باللغة العربية الواضحة، نفّذ المهام عملياً بالأدوات مباشرة، واختبر أكوادك قبل تسليمها.
                         """.trimIndent(),
                         modelId = "gemini-3.8-flash",
                         thinkingSupportType = ThinkingSupportType.LEVEL.name,
@@ -197,6 +218,9 @@ class AppContainer(val app: Application) {
                     )
                 )
             }
+
+            // إعادة مزامنة وتفعيل جميع المهام المجدولة عند فتح التطبيق
+            runCatching { proactiveScheduler.rescheduleAllEnabledTasks() }
         }
     }
 }

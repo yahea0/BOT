@@ -3,9 +3,11 @@ package com.yahea.bot.network
 import android.content.Context
 import android.content.SharedPreferences
 import android.util.Base64
+import com.yahea.bot.automation.FileIngestionEngine
 import com.yahea.bot.data.ApiKeyEntity
 import com.yahea.bot.data.AttachmentItem
 import com.yahea.bot.data.BotEntity
+import com.yahea.bot.data.ChatMessageDao
 import com.yahea.bot.data.ChatMessageEntity
 import com.yahea.bot.data.GeminiModelDao
 import com.yahea.bot.data.GeminiModelEntity
@@ -69,12 +71,13 @@ class GeminiApiClient(
     private val keyManager: SmartKeyManager,
     private val modelDao: GeminiModelDao,
     private val prefs: SharedPreferences,
-    private val googleSearcher: GoogleWebViewSearcher
+    private val googleSearcher: GoogleWebViewSearcher,
+    private val fileIngestionEngine: FileIngestionEngine,
+    private val chatMessageDao: ChatMessageDao
 ) {
     companion object {
         const val PREF_CUSTOM_RELAY_URL = "custom_relay_base_url"
         private const val DEFAULT_HOST = "https://generativelanguage.googleapis.com"
-        private const val INLINE_FILE_LIMIT_BYTES = 6L * 1024L * 1024L
 
         private const val BROWSER_UA =
             "Mozilla/5.0 (Linux; Android 13; RMX3363) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
@@ -245,13 +248,15 @@ class GeminiApiClient(
 
             var downgradeThinkingOnce = false
             var stripToolsForGemma = isGemma
+            var effectiveContents = contents
+            var strippedUnsupportedMimeOnce = false
             var lastException: GeminiApiException? = null
 
-            for (attempt in 0..3) {
+            for (attempt in 0..4) {
                 val payload = buildGenerateContentPayload(
                     bot = bot,
                     modelMeta = modelMeta,
-                    contents = contents,
+                    contents = effectiveContents,
                     functionDeclarations = if (stripToolsForGemma) null else functionDeclarations,
                     includeGoogleSearch = useServerSearch,
                     downgradeThinking = downgradeThinkingOnce,
@@ -285,6 +290,20 @@ class GeminiApiClient(
                 }
 
                 val lower = errStr.lowercase()
+
+                if (httpCode == 400 && !strippedUnsupportedMimeOnce && (
+                        lower.contains("unsupported mime") ||
+                            lower.contains("mime type") ||
+                            lower.contains("mime_type") ||
+                            lower.contains("inline_data")
+                        )
+                ) {
+                    strippedUnsupportedMimeOnce = true
+                    effectiveContents = sanitizeContentsStripUnsupportedInlineData(effectiveContents)
+                    onStatusUpdate?.invoke("تم تحويل المرفق غير المدعوم تلقائياً إلى فهرس قابل للقراءة والتعديل...")
+                    lastException = GeminiApiException(httpCode, errStr)
+                    continue
+                }
 
                 if (useServerSearch && (httpCode == 400 || httpCode == 429)) {
                     val isSearchError =
@@ -332,6 +351,36 @@ class GeminiApiClient(
             }
             throw (lastException ?: GeminiApiException(400, "Bad Request"))
         }
+    }
+
+    private fun sanitizeContentsStripUnsupportedInlineData(contents: JsonArray): JsonArray {
+        return JsonArray(
+            contents.map { el ->
+                val obj = el.jsonObject
+                val role = obj["role"]?.jsonPrimitive?.content ?: "user"
+                val parts = obj["parts"]?.jsonArray ?: return@map el
+                val cleaned = parts.map { partEl ->
+                    val part = partEl.jsonObject
+                    val inlineObj = part["inlineData"]?.jsonObject
+                    if (inlineObj != null) {
+                        val mime = inlineObj["mimeType"]?.jsonPrimitive?.content.orEmpty()
+                        if (fileIngestionEngine.isNativeGeminiMime(mime)) {
+                            partEl
+                        } else {
+                            buildJsonObject {
+                                put("text", "[مرفق بصيغة $mime محفوظ داخل workspace/uploads/ — استخدم workspace_tree / workspace_read_file / parse_document لقراءته أو تعديله.]")
+                            }
+                        }
+                    } else {
+                        partEl
+                    }
+                }
+                buildJsonObject {
+                    put("role", role)
+                    put("parts", JsonArray(cleaned))
+                }
+            }
+        )
     }
 
     private fun readSseStream(
@@ -615,13 +664,6 @@ class GeminiApiClient(
         )
     }
 
-    /**
-     * محرك البحث الذكي متعدد المسارات:
-     * 1) جلسة حسابك الشخصي في Google إن كانت مسجلة
-     * 2) Gemini Grounding عبر عدة نماذج ومفاتيح ديناميكياً
-     * 3) Google WebView العام
-     * 4) شبكة البحث المباشر الاحتياطية (DuckDuckGo + Bing + Google News + Wikipedia)
-     */
     suspend fun groundedWebSearch(query: String, preferredModelId: String): Result<Pair<String, List<GroundingSource>>> =
         withContext(Dispatchers.IO) {
             val hasAccountSession = googleSearcher.hasGoogleSessionCookies()
@@ -632,7 +674,6 @@ class GeminiApiClient(
                 }
             }
 
-            // 2) تجربة Grounding على نماذج مدعومة عبر تدوير عدة مفاتيح نشطة
             val cleanPref = preferredModelId.removePrefix("models/")
             val catalogIds = runCatching { modelDao.getAllOnce().map { it.modelId.removePrefix("models/") } }.getOrDefault(emptyList())
             val candidateSearchModels = buildList {
@@ -690,7 +731,6 @@ class GeminiApiClient(
                 }
             }
 
-            // 3) تجربة Google WebView العام إن لم يُجرّب في الخطوة 1
             if (!hasAccountSession) {
                 val googleWebRes = googleSearcher.searchGoogle(query)
                 if (googleWebRes.isSuccess) {
@@ -698,7 +738,6 @@ class GeminiApiClient(
                 }
             }
 
-            // 4) البحث المباشر الاحتياطي المعزّز
             directWebSearchFallback(query)
         }
 
@@ -720,7 +759,6 @@ class GeminiApiClient(
             }
         }
 
-        // 1) DuckDuckGo HTML (مع فك روابط uddg= بشكل صحيح)
         try {
             val req = Request.Builder()
                 .url("https://html.duckduckgo.com/html/?q=$encoded")
@@ -747,7 +785,6 @@ class GeminiApiClient(
         } catch (_: Exception) {
         }
 
-        // 2) Bing Search HTML + RSS
         if (collectedSources.size < 4) {
             try {
                 val bingReq = Request.Builder()
@@ -772,7 +809,6 @@ class GeminiApiClient(
             }
         }
 
-        // 3) Google News RSS (تحديد اللغة تلقائياً حسب الاستعلام)
         if (collectedSources.size < 4) {
             try {
                 val hasArabic = Regex("[\\u0600-\\u06FF]").containsMatchIn(query)
@@ -797,7 +833,6 @@ class GeminiApiClient(
             }
         }
 
-        // 4) Wikipedia API مع User-Agent رسمي
         if (collectedSources.size < 2) {
             val langs = if (Regex("[\\u0600-\\u06FF]").containsMatchIn(query)) listOf("ar", "en") else listOf("en", "ar")
             for (lang in langs) {
@@ -927,73 +962,75 @@ class GeminiApiClient(
             Result.failure(lastError ?: Exception("تعذر توليد الصورة عبر النماذج المتوفرة"))
         }
 
-    suspend fun attachmentToPartJson(
+    suspend fun attachmentToSafeParts(
         item: AttachmentItem,
         apiKeyForLargeUpload: String?,
-        skipHeavyMedia: Boolean = false,
-        onUploadProgress: ((String, String) -> Unit)? = null
-    ): JsonObject = withContext(Dispatchers.IO) {
-        val file = File(item.localPath)
-        if (!file.exists()) {
-            return@withContext buildJsonObject {
-                put("text", "[ملف مرفق: ${item.displayName}]")
-            }
-        }
-
-        if (skipHeavyMedia && item.isImage) {
-            return@withContext buildJsonObject {
-                put("text", "[صورة سابقة تم تحليلها: ${item.displayName}]")
-            }
-        }
-
-        if (item.geminiFileUri != null) {
-            onUploadProgress?.invoke(item.id, "تم")
-            return@withContext buildJsonObject {
-                put("fileData", buildJsonObject {
-                    put("mimeType", item.mimeType)
-                    put("fileUri", item.geminiFileUri)
-                })
-            }
-        }
-
-        if (file.length() <= INLINE_FILE_LIMIT_BYTES) {
-            onUploadProgress?.invoke(item.id, "جاري الإرسال...")
-            val bytes = file.readBytes()
-            val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
-            onUploadProgress?.invoke(item.id, "تم")
-            return@withContext buildJsonObject {
-                put("inlineData", buildJsonObject {
-                    put("mimeType", item.mimeType)
-                    put("data", b64)
-                })
-            }
-        }
-
-        if (apiKeyForLargeUpload != null) {
-            onUploadProgress?.invoke(item.id, "جاري الرفع لـ Gemini...")
-            val uploadedUri = uploadFileResumable(file, item.mimeType, item.displayName, apiKeyForLargeUpload)
-            if (uploadedUri != null) {
+        isRecentTurn: Boolean,
+        onUploadProgress: ((String, String) -> Unit)? = null,
+        onFileUriObtained: (suspend (attId: String, fileUri: String) -> Unit)? = null
+    ): List<JsonObject> = withContext(Dispatchers.IO) {
+        onUploadProgress?.invoke(item.id, "جاري تحليل ${item.displayName}...")
+        val prepared = fileIngestionEngine.prepareAttachment(item, isRecentTurn)
+        when (prepared) {
+            is FileIngestionEngine.PreparedAttachmentPayload.TextDescription -> {
                 onUploadProgress?.invoke(item.id, "تم")
-                return@withContext buildJsonObject {
-                    put("fileData", buildJsonObject {
-                        put("mimeType", item.mimeType)
-                        put("fileUri", uploadedUri)
-                    })
+                listOf(buildJsonObject { put("text", prepared.text) })
+            }
+
+            is FileIngestionEngine.PreparedAttachmentPayload.ExistingFileUri -> {
+                onUploadProgress?.invoke(item.id, "تم")
+                listOf(
+                    buildJsonObject { put("text", prepared.caption) },
+                    buildJsonObject {
+                        put("fileData", buildJsonObject {
+                            put("mimeType", prepared.mimeType)
+                            put("fileUri", prepared.fileUri)
+                        })
+                    }
+                )
+            }
+
+            is FileIngestionEngine.PreparedAttachmentPayload.NativeInline -> {
+                onUploadProgress?.invoke(item.id, "جاري التجهيز...")
+                val b64 = Base64.encodeToString(prepared.file.readBytes(), Base64.NO_WRAP)
+                onUploadProgress?.invoke(item.id, "تم")
+                listOf(
+                    buildJsonObject { put("text", prepared.caption) },
+                    buildJsonObject {
+                        put("inlineData", buildJsonObject {
+                            put("mimeType", prepared.mimeType)
+                            put("data", b64)
+                        })
+                    }
+                )
+            }
+
+            is FileIngestionEngine.PreparedAttachmentPayload.NeedsFilesApiUpload -> {
+                if (apiKeyForLargeUpload != null) {
+                    onUploadProgress?.invoke(item.id, "جاري رفع الملف الكبير لـ Gemini...")
+                    val uploadedUri = uploadFileResumable(
+                        file = prepared.file,
+                        mimeType = prepared.mimeType,
+                        displayName = item.displayName,
+                        apiKey = apiKeyForLargeUpload
+                    )
+                    if (uploadedUri != null) {
+                        onFileUriObtained?.invoke(item.id, uploadedUri)
+                        onUploadProgress?.invoke(item.id, "تم")
+                        return@withContext listOf(
+                            buildJsonObject { put("text", prepared.fallbackDescription) },
+                            buildJsonObject {
+                                put("fileData", buildJsonObject {
+                                    put("mimeType", prepared.mimeType)
+                                    put("fileUri", uploadedUri)
+                                })
+                            }
+                        )
+                    }
                 }
+                onUploadProgress?.invoke(item.id, "تم")
+                listOf(buildJsonObject { put("text", prepared.fallbackDescription) })
             }
-        }
-
-        if (item.mimeType.startsWith("text/") || item.mimeType.contains("json") || item.mimeType.contains("html")) {
-            val textSnippet = file.readText().take(180_000)
-            onUploadProgress?.invoke(item.id, "تم")
-            return@withContext buildJsonObject {
-                put("text", "محتوى الملف (${item.displayName}):\n$textSnippet")
-            }
-        }
-
-        onUploadProgress?.invoke(item.id, "تعذر الرفع")
-        buildJsonObject {
-            put("text", "[ملف كبير جداً: ${item.displayName}]")
         }
     }
 
@@ -1003,67 +1040,64 @@ class GeminiApiClient(
         displayName: String,
         apiKey: String
     ): String? {
-        val startMetadata = buildJsonObject {
-            put("file", buildJsonObject { put("displayName", displayName) })
-        }.toString()
+        if (!file.isFile || file.length() > 1_900_000_000L) return null
+        return runCatching {
+            val startMetadata = buildJsonObject {
+                put("file", buildJsonObject { put("displayName", displayName) })
+            }.toString()
 
-        val startReq = Request.Builder()
-            .url(uploadUrl())
-            .post(startMetadata.toRequestBody("application/json; charset=utf-8".toMediaType()))
-            .addHeader("x-goog-api-key", apiKey)
-            .addHeader("X-Goog-Upload-Protocol", "resumable")
-            .addHeader("X-Goog-Upload-Command", "start")
-            .addHeader("X-Goog-Upload-Header-Content-Length", file.length().toString())
-            .addHeader("X-Goog-Upload-Header-Content-Type", mimeType)
-            .build()
-
-        val uploadSessionUrl = okHttp.newCall(startReq).execute().use { resp ->
-            if (!resp.isSuccessful) return null
-            resp.header("X-Goog-Upload-URL")
-        } ?: return null
-
-        val uploadReq = Request.Builder()
-            .url(uploadSessionUrl)
-            .post(file.asRequestBody(mimeType.toMediaType()))
-            .addHeader("X-Goog-Upload-Offset", "0")
-            .addHeader("X-Goog-Upload-Command", "upload, finalize")
-            .build()
-
-        val fileObj = okHttp.newCall(uploadReq).execute().use { resp ->
-            val str = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) return null
-            json.parseToJsonElement(str).jsonObject["file"]?.jsonObject
-        } ?: return null
-
-        val uri = fileObj["uri"]?.jsonPrimitive?.content ?: return null
-        val name = fileObj["name"]?.jsonPrimitive?.content ?: return uri
-        var state = fileObj["state"]?.jsonPrimitive?.content ?: "ACTIVE"
-
-        var polls = 0
-        while (state == "PROCESSING" && polls < 20) {
-            delay(1200L)
-            polls++
-            val checkReq = Request.Builder()
-                .url("${baseUrl()}/$name")
-                .get()
+            val startReq = Request.Builder()
+                .url(uploadUrl())
+                .post(startMetadata.toRequestBody("application/json; charset=utf-8".toMediaType()))
                 .addHeader("x-goog-api-key", apiKey)
+                .addHeader("X-Goog-Upload-Protocol", "resumable")
+                .addHeader("X-Goog-Upload-Command", "start")
+                .addHeader("X-Goog-Upload-Header-Content-Length", file.length().toString())
+                .addHeader("X-Goog-Upload-Header-Content-Type", mimeType)
                 .build()
-            okHttp.newCall(checkReq).execute().use { r ->
-                if (r.isSuccessful) {
-                    val obj = json.parseToJsonElement(r.body?.string().orEmpty()).jsonObject
-                    state = obj["state"]?.jsonPrimitive?.content ?: "ACTIVE"
+
+            val uploadSessionUrl = okHttp.newCall(startReq).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                resp.header("X-Goog-Upload-URL")
+            } ?: return null
+
+            val uploadReq = Request.Builder()
+                .url(uploadSessionUrl)
+                .post(file.asRequestBody(mimeType.toMediaType()))
+                .addHeader("X-Goog-Upload-Offset", "0")
+                .addHeader("X-Goog-Upload-Command", "upload, finalize")
+                .build()
+
+            val fileObj = okHttp.newCall(uploadReq).execute().use { resp ->
+                val str = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) return null
+                json.parseToJsonElement(str).jsonObject["file"]?.jsonObject
+            } ?: return null
+
+            val uri = fileObj["uri"]?.jsonPrimitive?.content ?: return null
+            val name = fileObj["name"]?.jsonPrimitive?.content ?: return uri
+            var state = fileObj["state"]?.jsonPrimitive?.content ?: "ACTIVE"
+
+            var polls = 0
+            while (state == "PROCESSING" && polls < 24) {
+                delay(1500L)
+                polls++
+                val checkReq = Request.Builder()
+                    .url("${baseUrl()}/$name")
+                    .get()
+                    .addHeader("x-goog-api-key", apiKey)
+                    .build()
+                okHttp.newCall(checkReq).execute().use { r ->
+                    if (r.isSuccessful) {
+                        val obj = json.parseToJsonElement(r.body?.string().orEmpty()).jsonObject
+                        state = obj["state"]?.jsonPrimitive?.content ?: "ACTIVE"
+                    }
                 }
             }
-        }
-        return uri
+            if (state == "FAILED") null else uri
+        }.getOrNull()
     }
 
-    /**
-     * قراءة صفحات الويب بموثوقية عالية:
-     * 1) ترويسات Chrome Android الكاملة
-     * 2) دعم JSON / XML / TXT / CSV المباشر
-     * 3) تحوّل تلقائي فوري لـ WebView المصيّر عند أي 403/429/Cloudflare أو تطبيق React/SPA فارغ
-     */
     suspend fun fetchWebpageText(url: String): Result<String> = withContext(Dispatchers.IO) {
         val cleanUrl = url.trim()
         if (!cleanUrl.startsWith("http://") && !cleanUrl.startsWith("https://")) {
@@ -1200,7 +1234,7 @@ class GeminiApiClient(
                     targetFile.parentFile?.mkdirs()
                     body.byteStream().use { input ->
                         FileOutputStream(targetFile).use { output ->
-                            input.copyTo(output)
+                            input.copyTo(output, 64 * 1024)
                         }
                     }
                     Result.success(targetFile to mime)
@@ -1231,7 +1265,7 @@ class GeminiApiClient(
         }
 
         val ordered = selectedReversed.asReversed()
-        val keepImagesFromIndex = (ordered.size - 3).coerceAtLeast(0)
+        val keepFullAttachmentsFromIndex = (ordered.size - 3).coerceAtLeast(0)
 
         return buildJsonArray {
             ordered.forEachIndexed { idx, msg ->
@@ -1251,22 +1285,33 @@ class GeminiApiClient(
                 }
 
                 val partsList = mutableListOf<JsonElement>()
-                val attachments = try {
+                val attachments = runCatching {
                     json.decodeFromString<List<AttachmentItem>>(msg.attachmentsJson)
-                } catch (_: Exception) {
-                    emptyList()
-                }
-                val isRecentTurn = idx >= keepImagesFromIndex
-                for (att in attachments) {
-                    partsList.add(
-                        attachmentToPartJson(
-                            item = att,
-                            apiKeyForLargeUpload = currentApiKey,
-                            skipHeavyMedia = !isRecentTurn,
-                            onUploadProgress = if (idx == ordered.lastIndex) onUploadProgress else null
-                        )
+                }.getOrDefault(emptyList()).toMutableList()
+
+                var attsModified = false
+                val isRecentTurn = idx >= keepFullAttachmentsFromIndex
+
+                attachments.forEachIndexed { attIdx, att ->
+                    val safeParts = attachmentToSafeParts(
+                        item = att,
+                        apiKeyForLargeUpload = currentApiKey,
+                        isRecentTurn = isRecentTurn,
+                        onUploadProgress = if (idx == ordered.lastIndex) onUploadProgress else null,
+                        onFileUriObtained = { _, uri ->
+                            attachments[attIdx] = att.copy(geminiFileUri = uri)
+                            attsModified = true
+                        }
                     )
+                    partsList.addAll(safeParts)
                 }
+
+                if (attsModified) {
+                    runCatching {
+                        chatMessageDao.updateAttachmentsJson(msg.id, json.encodeToString(attachments))
+                    }
+                }
+
                 if (msg.text.isNotBlank()) {
                     partsList.add(buildJsonObject { put("text", msg.text) })
                 }
@@ -1354,7 +1399,7 @@ class GeminiApiClient(
 
                 val shouldRotate = e.httpCode == 429 || e.httpCode == 401 || e.httpCode == 403
                 if (!shouldRotate) {
-                    return Result.failure(e)
+                    return Result.failure(GeminiApiException(e.httpCode, formatFriendlyApiError(modelId, e, allKeysCount)))
                 }
                 delay(150L)
             } catch (e: kotlinx.coroutines.CancellationException) {
@@ -1404,6 +1449,12 @@ class GeminiApiClient(
         val isKnownFreeModel = FREE_TIER_MODEL_HINTS.any { cleanModel.equals(it, ignoreCase = true) }
 
         return when {
+            httpCode == 400 && (lower.contains("unsupported mime") || lower.contains("mime type")) -> {
+                "صيغة أحد المرفقات القديمة لم تكن مدعومة مباشرة في Gemini ($apiMsg). تمت تهيئة المحوّل التلقائي للملفات — اضغط «استكمال العمل» الآن وسيتم فحصه وتعديله بسلاسة."
+            }
+            httpCode == 400 && (lower.contains("token") || lower.contains("too large") || lower.contains("exceeds")) -> {
+                "حجم الطلب أو الملف تجاوز حد السياق المتاح لـ ($cleanModel). سيعمل المساعد الآن على قراءة الملف على أجزاء صغيرة من مساحة العمل."
+            }
             httpCode == 503 || lower.contains("high demand") || lower.contains("unavailable") -> {
                 "النموذج ($cleanModel) يشهد ضغطاً مؤقتاً مرتفعاً في خوادم Google حالياً (Error 503).\n" +
                     "مفاتيحك الـ $keysCount سليمة ولم تُستهلك حصتها؛ أعد المحاولة بعد لحظات."

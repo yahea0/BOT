@@ -18,6 +18,7 @@ import com.yahea.bot.data.GeminiModelEntity
 import com.yahea.bot.data.MemoryEntity
 import com.yahea.bot.data.ModelCapabilityResolver
 import com.yahea.bot.data.PendingAttachment
+import com.yahea.bot.data.ScheduledTaskEntity
 import com.yahea.bot.data.TaskPlanEntity
 import com.yahea.bot.data.ThinkingLevelOption
 import com.yahea.bot.overlay.FloatingHudService
@@ -38,6 +39,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
 
@@ -63,6 +65,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val memories: StateFlow<List<MemoryEntity>> = container.memoryAndTaskEngine.observeAllMemories()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val scheduledTasks: StateFlow<List<ScheduledTaskEntity>> = container.proactiveScheduler.observeTasks()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val activeTaskPlan: StateFlow<TaskPlanEntity?> = activeBot
@@ -100,6 +105,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _batteryOptimizationIgnored = MutableStateFlow(false)
     val batteryOptimizationIgnored: StateFlow<Boolean> = _batteryOptimizationIgnored.asStateFlow()
+
+    private val _exactAlarmGranted = MutableStateFlow(false)
+    val exactAlarmGranted: StateFlow<Boolean> = _exactAlarmGranted.asStateFlow()
 
     private val _termuxInstalled = MutableStateFlow(false)
     val termuxInstalled: StateFlow<Boolean> = _termuxInstalled.asStateFlow()
@@ -168,11 +176,165 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _accessibilityEnabled.value = BotAccessibilityService.isRunning.value || isAccessibilitySettingsEnabled()
         val pm = ctx.getSystemService(PowerManager::class.java)
         _batteryOptimizationIgnored.value = pm.isIgnoringBatteryOptimizations(ctx.packageName)
+        _exactAlarmGranted.value = container.proactiveScheduler.canScheduleExactAlarms()
         _googleAccountLoggedIn.value = container.googleSearcher.hasGoogleSessionCookies()
         _termuxInstalled.value = container.termuxBridge.isTermuxInstalled()
         _termuxPermissionGranted.value = container.termuxBridge.isRunCommandPermissionGranted()
     }
 
+    // === خزنة الذاكرة اليدوية (نصوص + صور + أي ملف) ===
+    fun prepareMemoryAttachmentFromUri(uri: Uri, onReady: (PendingAttachment?) -> Unit) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                val ctx = getApplication<Application>()
+                FileUtils.copyUriToInternalAttachment(
+                    context = ctx,
+                    uri = uri,
+                    targetDir = FileUtils.memoryVaultDir(ctx),
+                    maxImageDim = 1600
+                )
+            }
+            if (res == null) _toastMessage.value = "تعذر قراءة الملف المحدد للذاكرة."
+            onReady(res)
+        }
+    }
+
+    fun prepareMemoryCameraAttachment(file: File, onReady: (PendingAttachment?) -> Unit) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                if (!file.exists() || file.length() == 0L) null
+                else {
+                    val ctx = getApplication<Application>()
+                    FileUtils.copyUriToInternalAttachment(
+                        context = ctx,
+                        uri = Uri.fromFile(file),
+                        targetDir = FileUtils.memoryVaultDir(ctx),
+                        maxImageDim = 1600
+                    )
+                }
+            }
+            if (res == null) _toastMessage.value = "تعذر حفظ الصورة الملتقطة في الذاكرة."
+            onReady(res)
+        }
+    }
+
+    fun saveMemoryEntry(
+        existingId: Long?,
+        title: String,
+        content: String,
+        category: String,
+        tags: String,
+        importance: Int,
+        attachment: PendingAttachment?,
+        removeExistingAttachment: Boolean
+    ) {
+        viewModelScope.launch {
+            val botId = activeBot.value?.id ?: "GLOBAL"
+            val (_, msg) = container.memoryAndTaskEngine.saveMemory(
+                botId = botId,
+                title = title,
+                content = content,
+                category = category,
+                tags = tags,
+                importance = importance,
+                existingId = existingId,
+                attachmentPath = attachment?.localPath,
+                attachmentName = attachment?.displayName,
+                attachmentMime = attachment?.mimeType,
+                attachmentSize = attachment?.sizeBytes ?: 0L,
+                attachmentIsImage = attachment?.isImage ?: false,
+                removeExistingAttachment = removeExistingAttachment
+            )
+            _toastMessage.value = msg
+        }
+    }
+
+    fun attachMemoryFileToChat(memory: MemoryEntity) {
+        val path = memory.attachmentPath
+        if (path.isNullOrBlank()) return
+        val file = File(path)
+        if (!file.exists()) {
+            _toastMessage.value = "الملف غير موجود على القرص."
+            return
+        }
+        val att = PendingAttachment(
+            id = UUID.randomUUID().toString(),
+            localPath = file.absolutePath,
+            displayName = memory.attachmentName ?: file.name,
+            mimeType = memory.attachmentMime ?: FileUtils.guessMimeType(file.name),
+            sizeBytes = file.length(),
+            isImage = memory.attachmentIsImage,
+            isPreparing = false
+        )
+        _pendingAttachments.value = _pendingAttachments.value + att
+        _toastMessage.value = "تم إرفاق «${att.displayName}» بالمحادثة ✓"
+    }
+
+    fun deleteMemory(id: Long) {
+        viewModelScope.launch {
+            val (_, msg) = container.memoryAndTaskEngine.deleteMemory(id)
+            _toastMessage.value = msg
+        }
+    }
+
+    // === المجدول التلقائي للرسائل والمهام الدورية ===
+    fun saveScheduledTask(
+        existingId: String?,
+        botId: String,
+        title: String,
+        prompt: String,
+        intervalMinutes: Int,
+        isOneShot: Boolean,
+        enabled: Boolean,
+        sendNotification: Boolean,
+        speakOutLoud: Boolean,
+        firstDelayMinutes: Int? = null
+    ) {
+        viewModelScope.launch {
+            if (prompt.isBlank()) {
+                _toastMessage.value = "اكتب نص الرسالة أو المهمة التلقائية أولاً."
+                return@launch
+            }
+            val saved = container.proactiveScheduler.createOrUpdateTask(
+                existingId = existingId,
+                botId = botId.ifBlank { activeBot.value?.id ?: "default-monolith-agent" },
+                title = title,
+                prompt = prompt,
+                intervalMinutes = intervalMinutes,
+                isOneShot = isOneShot,
+                enabled = enabled,
+                sendNotification = sendNotification,
+                speakOutLoud = speakOutLoud,
+                firstDelayMinutes = firstDelayMinutes
+            )
+            _toastMessage.value = if (saved.enabled) {
+                "تم جدولة «${saved.title}» (${FileUtils.formatDateTime(saved.nextRunAtMs)}) ✓"
+            } else {
+                "تم حفظ المهمة المجدولة (متوقفة)."
+            }
+        }
+    }
+
+    fun toggleScheduledTask(taskId: String, enabled: Boolean) {
+        viewModelScope.launch {
+            container.proactiveScheduler.setTaskEnabled(taskId, enabled)
+            _toastMessage.value = if (enabled) "تم تفعيل المهمة المجدولة ✓" else "تم إيقاف المهمة المجدولة."
+        }
+    }
+
+    fun runScheduledTaskNow(task: ScheduledTaskEntity) {
+        container.agentEngine.triggerProactiveScheduledTask(task, forceEvenIfManual = true)
+        _toastMessage.value = "بدأ تنفيذ «${task.title}» الآن..."
+    }
+
+    fun deleteScheduledTask(taskId: String) {
+        viewModelScope.launch {
+            container.proactiveScheduler.deleteTask(taskId)
+            _toastMessage.value = "تم حذف المهمة المجدولة."
+        }
+    }
+
+    // === Termux ===
     fun refreshTermuxStatus(runLiveProbe: Boolean = false) {
         val installed = container.termuxBridge.isTermuxInstalled()
         val granted = container.termuxBridge.isRunCommandPermissionGranted()
@@ -236,9 +398,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun openTermuxApp() {
         val ok = container.termuxBridge.openTermuxApp()
-        if (!ok) {
-            _toastMessage.value = "تطبيق Termux غير مثبت على الهاتف."
-        }
+        if (!ok) _toastMessage.value = "تطبيق Termux غير مثبت على الهاتف."
     }
 
     fun copyTermuxEnableCommand() {
@@ -276,19 +436,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _toastMessage.value = msg
                 val (_, report) = container.workspaceTools.setupAndInspectToolchain("inspect")
                 _toolchainReport.value = report
-                if (!ok && msg.isBlank()) {
-                    _toastMessage.value = "تعذر إكمال التثبيت."
-                }
+                if (!ok && msg.isBlank()) _toastMessage.value = "تعذر إكمال التثبيت."
             } finally {
                 _isInstallingTool.value = false
             }
-        }
-    }
-
-    fun deleteMemory(id: Long) {
-        viewModelScope.launch {
-            val (_, msg) = container.memoryAndTaskEngine.deleteMemory(id)
-            _toastMessage.value = msg
         }
     }
 
@@ -335,6 +486,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             val ext = when (language.lowercase()) {
                 "html", "htm" -> "html"
+                "svg" -> "svg"
                 "js", "javascript" -> "js"
                 "ts", "typescript" -> "ts"
                 "py", "python" -> "py"
@@ -356,7 +508,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 FileUtils.guessMimeType(fileName)
             )
             _toastMessage.value = if (ok) {
-                "تم حفظ الكود في التنزيلات: Download/MonolithBot/$fileName"
+                "تم حفظ الملف في التنزيلات: Download/MonolithBot/$fileName"
             } else {
                 "تعذر الحفظ في مجلد التنزيلات."
             }
@@ -384,11 +536,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun saveCustomRelayUrl(url: String) {
         container.geminiClient.setCustomRelayUrl(url)
         _customRelayUrl.value = container.geminiClient.getCustomRelayUrl()
-        _toastMessage.value = if (url.isBlank()) {
-            "تم الرجوع للاتصال المباشر المسرّع."
-        } else {
-            "تم حفظ عنوان الوسيط المسرّع."
-        }
+        _toastMessage.value = if (url.isBlank()) "تم الرجوع للاتصال المباشر المسرّع." else "تم حفظ عنوان الوسيط المسرّع."
     }
 
     fun selectBot(botId: String) {
@@ -527,11 +675,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun speakMessage(text: String) {
-        if (isSpeaking.value) {
-            container.voiceManager.stopSpeaking()
-        } else {
-            container.voiceManager.speak(text)
-        }
+        if (isSpeaking.value) container.voiceManager.stopSpeaking() else container.voiceManager.speak(text)
     }
 
     fun copyMessage(message: ChatMessageEntity) {
@@ -558,7 +702,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val ctx = getApplication<Application>()
         val tempId = UUID.randomUUID().toString()
         val displayName = FileUtils.queryDisplayName(ctx, uri) ?: "جاري التحميل..."
-        val mime = ctx.contentResolver.getType(uri) ?: "application/octet-stream"
+        val mime = FileUtils.guessMimeType(displayName).let { guessed ->
+            val sys = ctx.contentResolver.getType(uri)
+            if (sys.isNullOrBlank() || sys == "application/octet-stream") guessed else sys
+        }
 
         val placeholder = PendingAttachment(
             id = tempId,
@@ -566,7 +713,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             displayName = displayName,
             mimeType = mime,
             sizeBytes = 0L,
-            isImage = mime.startsWith("image/"),
+            isImage = mime.startsWith("image/") && !mime.contains("svg"),
             isPreparing = true
         )
         _pendingAttachments.value = _pendingAttachments.value + placeholder

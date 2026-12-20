@@ -11,6 +11,7 @@ import com.yahea.bot.data.BotEntity
 import com.yahea.bot.data.ChatMessageEntity
 import com.yahea.bot.data.GroundingSource
 import com.yahea.bot.data.PendingAttachment
+import com.yahea.bot.data.ScheduledTaskEntity
 import com.yahea.bot.data.ToolExecutionLog
 import com.yahea.bot.network.GeminiApiClient
 import com.yahea.bot.network.GeminiGenerationResult
@@ -76,10 +77,14 @@ class AgentEngine(
     private val pyodideEngine: PyodidePythonEngine,
     private val memoryAndTaskEngine: MemoryAndTaskEngine,
     private val googleSearcher: GoogleWebViewSearcher,
+    private val fileIngestionEngine: FileIngestionEngine,
+    private val devicePowerTools: DevicePowerTools,
+    private val proactiveScheduler: ProactiveScheduler,
     private val json: Json
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val checkpointPrefs = context.getSharedPreferences("monolith_checkpoints", Context.MODE_PRIVATE)
+    private val checkpointFile: File
+        get() = File(context.filesDir, "active_checkpoint.json")
     private var currentTaskJob: Job? = null
     private var liveVisionWatcherJob: Job? = null
     private var elapsedTickerJob: Job? = null
@@ -171,7 +176,49 @@ class AgentEngine(
             executeAgentLoop(
                 bot = bot,
                 attachCurrentScreenSnapshot = attachCurrentScreenSnapshot || bot.liveVisionEnabled,
-                speakResponse = speakResponseOverride ?: bot.voiceRepliesEnabled
+                speakResponse = speakResponseOverride ?: bot.voiceRepliesEnabled,
+                notifyOnFinish = true
+            )
+        }
+    }
+
+    /**
+     * يُستدعى تلقائياً من المجدول (AlarmManager) أو يدوياً عند الضغط على «تشغيل الآن»
+     */
+    fun triggerProactiveScheduledTask(task: ScheduledTaskEntity, forceEvenIfManual: Boolean = false) {
+        if (_state.value.isRunning && !forceEvenIfManual) {
+            scope.launch {
+                proactiveScheduler.postponeTaskBriefly(task.id, delayMinutes = 2)
+            }
+            return
+        }
+
+        currentTaskJob?.cancel()
+        currentTaskJob = scope.launch {
+            val bot = database.botDao().getById(task.botId)
+                ?: database.botDao().getById("default-monolith-agent")
+                ?: return@launch
+
+            val userMsg = ChatMessageEntity(
+                id = UUID.randomUUID().toString(),
+                botId = bot.id,
+                role = "user",
+                text = "⏰ [مهمة تلقائية مجدولة • ${task.title}]\n${task.prompt}",
+                timestampMs = System.currentTimeMillis()
+            )
+            database.chatMessageDao().upsert(userMsg)
+
+            val succeeded = executeAgentLoop(
+                bot = bot,
+                attachCurrentScreenSnapshot = false,
+                speakResponse = task.speakOutLoud,
+                notifyOnFinish = task.sendNotification,
+                notificationTitleOverride = "⏰ ${task.title}"
+            )
+            proactiveScheduler.markTaskExecutedAndReschedule(
+                taskId = task.id,
+                success = succeeded,
+                statusNote = if (succeeded) "تم الإرسال تلقائياً ✓" else "توقفت مؤقتاً أثناء التنفيذ"
             )
         }
     }
@@ -183,14 +230,12 @@ class AgentEngine(
             val messageDao = database.chatMessageDao()
 
             if (message.role == "user") {
-                val atts = try {
+                val atts = runCatching {
                     json.decodeFromString<List<AttachmentItem>>(message.attachmentsJson)
-                } catch (_: Exception) {
-                    emptyList()
-                }
+                }.getOrDefault(emptyList())
                 if (atts.isNotEmpty()) {
                     _state.value = _state.value.copy(
-                        uploadingAttachmentIds = atts.associate { it.id to "جاري إعادة الإرسال..." }
+                        uploadingAttachmentIds = atts.associate { it.id to "جاري إعادة التجهيز..." }
                     )
                 }
                 val clonedUser = message.copy(
@@ -201,14 +246,16 @@ class AgentEngine(
                 executeAgentLoop(
                     bot = bot,
                     attachCurrentScreenSnapshot = bot.liveVisionEnabled,
-                    speakResponse = bot.voiceRepliesEnabled
+                    speakResponse = bot.voiceRepliesEnabled,
+                    notifyOnFinish = true
                 )
             } else {
                 messageDao.deleteById(message.id)
                 executeAgentLoop(
                     bot = bot,
                     attachCurrentScreenSnapshot = bot.liveVisionEnabled,
-                    speakResponse = bot.voiceRepliesEnabled
+                    speakResponse = bot.voiceRepliesEnabled,
+                    notifyOnFinish = true
                 )
             }
         }
@@ -262,6 +309,34 @@ class AgentEngine(
         }.trim()
     }
 
+    /**
+     * يحذف البيانات الثنائية الثقيلة (Base64 inlineData) قبل حفظ نقطة الاستعادة في ملف آمن على القرص
+     * حتى لا يتجاوز الحجم بضعة كيلوبايتات ولا يتكرر خطأ Unsupported mime type عند الاستكمال.
+     */
+    private fun stripHeavyInlineDataForCheckpoint(contents: List<JsonElement>): JsonArray {
+        return JsonArray(
+            contents.map { el ->
+                val obj = el.jsonObject
+                val role = obj["role"]?.jsonPrimitive?.content ?: "user"
+                val parts = obj["parts"]?.jsonArray ?: return@map el
+                val cleaned = parts.map { pEl ->
+                    val p = pEl.jsonObject
+                    val inlineObj = p["inlineData"]?.jsonObject
+                    if (inlineObj != null) {
+                        val mime = inlineObj["mimeType"]?.jsonPrimitive?.content.orEmpty()
+                        buildJsonObject {
+                            put("text", "[وسائط محفوظة محلياً ($mime) — تمت معالجتها مسبقاً]")
+                        }
+                    } else pEl
+                }
+                buildJsonObject {
+                    put("role", role)
+                    put("parts", JsonArray(cleaned))
+                }
+            }
+        )
+    }
+
     private fun saveCheckpoint(
         botId: String,
         thoughts: String,
@@ -272,35 +347,46 @@ class AgentEngine(
         errorMsg: String?,
         speakResponse: Boolean
     ) {
-        try {
+        runCatching {
+            val lightweightContents = stripHeavyInlineDataForCheckpoint(contents)
             val payload = buildJsonObject {
                 put("botId", botId)
-                put("thoughts", thoughts)
-                put("answer", answer)
-                put("toolLogsJson", json.encodeToString(toolLogs))
-                put("contentsJson", JsonArray(contents).toString())
+                put("thoughts", thoughts.takeLast(60_000))
+                put("answer", answer.takeLast(80_000))
+                put("toolLogsJson", json.encodeToString(toolLogs.takeLast(120)))
+                put("contentsJson", lightweightContents.toString())
                 put("elapsedMs", elapsedMs)
-                put("errorMsg", errorMsg ?: "")
+                put("errorMsg", errorMsg.orEmpty())
                 put("speakResponse", speakResponse)
                 put("savedAtMs", System.currentTimeMillis())
             }.toString()
-            checkpointPrefs.edit().putString("active_checkpoint", payload).apply()
-        } catch (_: Exception) {
+            val tmp = File(context.filesDir, "active_checkpoint.json.tmp")
+            tmp.writeText(payload)
+            if (checkpointFile.exists()) checkpointFile.delete()
+            tmp.renameTo(checkpointFile)
         }
     }
 
     private fun clearCheckpoint() {
-        checkpointPrefs.edit().remove("active_checkpoint").apply()
+        runCatching { checkpointFile.delete() }
+        // تنظيف أي نسخة قديمة كانت مخزنة في SharedPreferences
+        runCatching {
+            context.getSharedPreferences("monolith_checkpoints", Context.MODE_PRIVATE)
+                .edit().remove("active_checkpoint").apply()
+        }
     }
 
     private fun loadCheckpoint(botId: String): JsonObject? {
-        return try {
-            val raw = checkpointPrefs.getString("active_checkpoint", null) ?: return null
+        return runCatching {
+            val raw = if (checkpointFile.isFile) {
+                checkpointFile.readText()
+            } else {
+                context.getSharedPreferences("monolith_checkpoints", Context.MODE_PRIVATE)
+                    .getString("active_checkpoint", null)
+            } ?: return null
             val obj = json.parseToJsonElement(raw).jsonObject
             if (obj["botId"]?.jsonPrimitive?.content == botId) obj else null
-        } catch (_: Exception) {
-            null
-        }
+        }.getOrNull()
     }
 
     fun resumeInterruptedTask(botId: String) {
@@ -313,6 +399,7 @@ class AgentEngine(
                 bot = bot,
                 attachCurrentScreenSnapshot = false,
                 speakResponse = cp?.get("speakResponse")?.jsonPrimitive?.booleanOrNull ?: bot.voiceRepliesEnabled,
+                notifyOnFinish = true,
                 resumedCheckpoint = cp
             )
         }
@@ -342,15 +429,17 @@ class AgentEngine(
 
     private fun updateLiveStatus(text: String, isThinking: Boolean = _state.value.isThinkingPhase) {
         _state.value = _state.value.copy(statusText = text, isThinkingPhase = isThinking)
-        AgentForegroundService.startOrUpdate(context, text)
+        runCatching { AgentForegroundService.startOrUpdate(context, text) }
     }
 
     private suspend fun executeAgentLoop(
         bot: BotEntity,
         attachCurrentScreenSnapshot: Boolean,
         speakResponse: Boolean,
+        notifyOnFinish: Boolean = true,
+        notificationTitleOverride: String? = null,
         resumedCheckpoint: JsonObject? = null
-    ) {
+    ): Boolean {
         val messageDao = database.chatMessageDao()
         val priorElapsedMs = resumedCheckpoint?.get("elapsedMs")?.jsonPrimitive?.longOrNull ?: 0L
         val loopStartWallMs = System.currentTimeMillis()
@@ -367,7 +456,7 @@ class AgentEngine(
         _state.value = _state.value.copy(
             isRunning = true,
             activeBotId = bot.id,
-            statusText = if (resumedCheckpoint != null) "جاري استكمال العمل من النقطة التي توقف عندها..." else "أنا أعمل حالياً على تحضير السياق...",
+            statusText = if (resumedCheckpoint != null) "جاري استكمال العمل من حيث توقف..." else "أنا أعمل حالياً على تحضير السياق والملفات...",
             liveThoughtsText = resumedCheckpoint?.get("thoughts")?.jsonPrimitive?.content.orEmpty(),
             liveAnswerText = resumedCheckpoint?.get("answer")?.jsonPrimitive?.content.orEmpty(),
             liveToolLogs = emptyList(),
@@ -376,7 +465,12 @@ class AgentEngine(
             isThinkingPhase = true,
             elapsedSeconds = priorElapsedMs / 1000L
         )
-        AgentForegroundService.startOrUpdate(context, if (resumedCheckpoint != null) "استكمال العمل: ${bot.name}" else "بدأ العمل: ${bot.name}")
+        runCatching {
+            AgentForegroundService.startOrUpdate(
+                context,
+                if (resumedCheckpoint != null) "استكمال العمل: ${bot.name}" else "بدأ العمل: ${bot.name}"
+            )
+        }
 
         var contentsForCheckpoint: List<JsonElement> = emptyList()
         var thoughtsForCheckpoint = StringBuilder()
@@ -384,7 +478,13 @@ class AgentEngine(
         var answerForCheckpoint = ""
 
         try {
-            val contentsMutable: MutableList<JsonElement> = if (resumedCheckpoint != null) {
+            // إذا كانت نقطة الاستعادة القديمة ملوثة بخطأ MIME نُعيد بناء السياق النظيف من DB مباشرة عبر FileIngestionEngine
+            val priorErrLower = resumedCheckpoint?.get("errorMsg")?.jsonPrimitive?.content.orEmpty().lowercase()
+            val checkpointHadMimeError = priorErrLower.contains("unsupported mime") ||
+                priorErrLower.contains("inline_data") ||
+                priorErrLower.contains("mime type")
+
+            val contentsMutable: MutableList<JsonElement> = if (resumedCheckpoint != null && !checkpointHadMimeError) {
                 val restoredRaw = resumedCheckpoint["contentsJson"]?.jsonPrimitive?.content.orEmpty()
                 val restoredList = runCatching {
                     json.parseToJsonElement(restoredRaw).jsonArray.toMutableList()
@@ -395,7 +495,7 @@ class AgentEngine(
                             put("role", "user")
                             put("parts", buildJsonArray {
                                 add(buildJsonObject {
-                                    put("text", "[استكمال تلقائي] انقطع الاتصال مؤقتاً وعاد الآن. استكمل العمل مباشرة من النقطة التي توقفت عندها دون إعادة الخطوات أو النصوص المكتوبة مسبقاً.")
+                                    put("text", "[استكمال تلقائي] انقطع الاتصال مؤقتاً وعاد الآن. استكمل العمل مباشرة من النقطة التي توقفت عندها دون إعادة الخطوات السابقة.")
                                 })
                             })
                         })
@@ -467,11 +567,14 @@ class AgentEngine(
             }
 
             val functionDeclarations = buildToolDeclarations(bot, includeSubAgent = true)
-            val restoredLogs = resumedCheckpoint?.get("toolLogsJson")?.jsonPrimitive?.content?.let { raw ->
-                runCatching { json.decodeFromString<List<ToolExecutionLog>>(raw) }.getOrNull()
-            }.orEmpty()
+            val restoredLogs = if (!checkpointHadMimeError) {
+                resumedCheckpoint?.get("toolLogsJson")?.jsonPrimitive?.content?.let { raw ->
+                    runCatching { json.decodeFromString<List<ToolExecutionLog>>(raw) }.getOrNull()
+                }.orEmpty()
+            } else emptyList()
+
             val accumulatedToolLogs = restoredLogs.toMutableList()
-            val accumulatedThoughts = StringBuilder(resumedCheckpoint?.get("thoughts")?.jsonPrimitive?.content.orEmpty())
+            val accumulatedThoughts = StringBuilder(if (!checkpointHadMimeError) resumedCheckpoint?.get("thoughts")?.jsonPrimitive?.content.orEmpty() else "")
             val accumulatedSources = mutableListOf<GroundingSource>()
             val generatedAttachments = mutableListOf<AttachmentItem>()
 
@@ -479,7 +582,7 @@ class AgentEngine(
             toolLogsForCheckpoint = accumulatedToolLogs
             contentsForCheckpoint = contentsMutable
 
-            var finalAnswerText = resumedCheckpoint?.get("answer")?.jsonPrimitive?.content.orEmpty()
+            var finalAnswerText = if (!checkpointHadMimeError) resumedCheckpoint?.get("answer")?.jsonPrimitive?.content.orEmpty() else ""
             answerForCheckpoint = finalAnswerText
             var lastRawParts = "[]"
 
@@ -593,12 +696,14 @@ class AgentEngine(
                 }
 
                 pendingInlineMedia.take(4).forEach { (mime, b64) ->
-                    responseParts.add(buildJsonObject {
-                        put("inlineData", buildJsonObject {
-                            put("mimeType", mime)
-                            put("data", b64)
+                    if (fileIngestionEngine.isNativeGeminiMime(mime)) {
+                        responseParts.add(buildJsonObject {
+                            put("inlineData", buildJsonObject {
+                                put("mimeType", mime)
+                                put("data", b64)
+                            })
                         })
-                    })
+                    }
                 }
 
                 contentsMutable.add(buildJsonObject {
@@ -646,7 +751,13 @@ class AgentEngine(
                 voiceManager.speak(rawFinalText)
             }
 
-            AgentForegroundService.notifyTaskFinished(context, bot.name, "⏱ $durationLabel • $rawFinalText")
+            if (notifyOnFinish) {
+                AgentForegroundService.notifyTaskFinished(
+                    context,
+                    notificationTitleOverride ?: bot.name,
+                    "⏱ $durationLabel • $rawFinalText"
+                )
+            }
 
             elapsedTickerJob?.cancel()
             elapsedTickerJob = null
@@ -661,6 +772,7 @@ class AgentEngine(
                 resumeErrorMessage = null,
                 isThinkingPhase = false
             )
+            return true
         } catch (ce: CancellationException) {
             elapsedTickerJob?.cancel()
             elapsedTickerJob = null
@@ -699,7 +811,13 @@ class AgentEngine(
                 timestampMs = System.currentTimeMillis()
             )
             messageDao.upsert(errMessage)
-            AgentForegroundService.notifyTaskFinished(context, bot.name, "توقفت مؤقتاً (اضغط استكمال العمل): $cleanErr")
+            if (notifyOnFinish) {
+                AgentForegroundService.notifyTaskFinished(
+                    context,
+                    notificationTitleOverride ?: bot.name,
+                    "توقفت مؤقتاً (اضغط استكمال العمل): $cleanErr"
+                )
+            }
             _state.value = _state.value.copy(
                 isRunning = false,
                 statusText = "توقفت مؤقتاً — جاهز للاستكمال",
@@ -712,6 +830,7 @@ class AgentEngine(
                 resumeBotId = bot.id,
                 isThinkingPhase = false
             )
+            return false
         } finally {
             elapsedTickerJob?.cancel()
             elapsedTickerJob = null
@@ -859,18 +978,34 @@ class AgentEngine(
         return stitched.toString().trim()
     }
 
+    /**
+     * تقليص السياق بأمان تام مع الحفاظ على ترابط أزواج (functionCall <-> functionResponse)
+     * حتى لا تنقطع المهمة أبداً بخطأ ترتيب الأدوار (HTTP 400).
+     */
     private fun compactAndPruneWorkingContext(
         contents: List<JsonElement>,
         toolLogs: List<ToolExecutionLog>
     ): JsonArray {
         val compactedList: List<JsonElement> = if (contents.size > 28) {
             val head = contents.take(2)
-            val tail = contents.takeLast(18)
-            val compactedCount = toolLogs.size - 9
-            val summaryText = if (compactedCount > 0) {
-                val recentDigest = toolLogs.take(compactedCount).takeLast(25)
+            var cutIdx = (contents.size - 18).coerceAtLeast(2)
+            // التأكد من عدم بدء الذيل برسالة functionResponse يتيمة بدون functionCall قبلها
+            while (cutIdx < contents.size) {
+                val obj = contents[cutIdx].jsonObject
+                val role = obj["role"]?.jsonPrimitive?.content ?: "user"
+                val parts = obj["parts"]?.jsonArray
+                val startsWithFuncResp = role == "user" && parts?.any { it.jsonObject["functionResponse"] != null } == true
+                if (startsWithFuncResp) {
+                    cutIdx++
+                } else {
+                    break
+                }
+            }
+            val tail = contents.subList(cutIdx, contents.size)
+            val summaryText = if (toolLogs.isNotEmpty()) {
+                val recentDigest = toolLogs.takeLast(25)
                     .joinToString(" -> ") { "${if (it.success) "✓" else "✕"} ${it.summary}" }
-                "[ملخص التقدم التراكمي للخطوات السابقة (إجمالي ${toolLogs.size} خطوة): $recentDigest]"
+                "[ملخص التقدم التراكمي (إجمالي ${toolLogs.size} خطوة): $recentDigest]"
             } else {
                 "[تمت معالجة الخطوات السابقة بنجاح]"
             }
@@ -893,8 +1028,8 @@ class AgentEngine(
                 if (role == "user" && parts != null && parts.any { it.jsonObject["inlineData"] != null }) {
                     val filteredParts = parts.map { part ->
                         val inlineMime = part.jsonObject["inlineData"]?.jsonObject?.get("mimeType")?.jsonPrimitive?.content.orEmpty()
-                        if (inlineMime.startsWith("image/") || inlineMime.startsWith("audio/")) {
-                            buildJsonObject { put("text", "[وسائط سابقة تم فحصها]") }
+                        if (inlineMime.isNotBlank()) {
+                            buildJsonObject { put("text", "[وسائط سابقة ($inlineMime) تم فحصها]") }
                         } else part
                     }
                     buildJsonObject {
@@ -923,7 +1058,108 @@ class AgentEngine(
         val acc = BotAccessibilityService.instance
 
         return when (name) {
-            // === أدوات جسر Termux الكامل والترسانة الجديدة ===
+            // === أدوات الجدولة التلقائية وحالة الهاتف والقوة ===
+            "schedule_task" -> {
+                val action = args["action"]?.jsonPrimitive?.content?.lowercase()?.trim() ?: "list"
+                when (action) {
+                    "create", "update" -> {
+                        val taskId = args["task_id"]?.jsonPrimitive?.content
+                        val title = args["title"]?.jsonPrimitive?.content ?: "رسالة مجدولة"
+                        val prompt = args["prompt"]?.jsonPrimitive?.content.orEmpty()
+                        if (prompt.isBlank()) {
+                            ToolExecOutput(false, "مهمة مجدولة بدون نص", "يرجى تمرير prompt واضح لما سيفعله المساعد تلقائياً.")
+                        } else {
+                            val intervalMin = (args["interval_minutes"]?.jsonPrimitive?.intOrNull ?: 180).coerceIn(5, 43_200)
+                            val oneShot = args["is_one_shot"]?.jsonPrimitive?.booleanOrNull ?: false
+                            val enabled = args["enabled"]?.jsonPrimitive?.booleanOrNull ?: true
+                            val notify = args["send_notification"]?.jsonPrimitive?.booleanOrNull ?: true
+                            val speak = args["speak_out_loud"]?.jsonPrimitive?.booleanOrNull ?: false
+                            val firstDelay = args["first_delay_minutes"]?.jsonPrimitive?.intOrNull
+                            val saved = proactiveScheduler.createOrUpdateTask(
+                                existingId = taskId,
+                                botId = bot.id,
+                                title = title,
+                                prompt = prompt,
+                                intervalMinutes = intervalMin,
+                                isOneShot = oneShot,
+                                enabled = enabled,
+                                sendNotification = notify,
+                                speakOutLoud = speak,
+                                firstDelayMinutes = firstDelay
+                            )
+                            val nextStr = if (saved.nextRunAtMs > 0) FileUtils.formatDateTime(saved.nextRunAtMs) else "متوقفة"
+                            ToolExecOutput(
+                                true,
+                                "جدولة: ${saved.title}",
+                                "تم حفظ المهمة المجدولة بنجاح!\nID: ${saved.id}\nالعنوان: ${saved.title}\nالتكرار: ${ProactiveScheduler.formatIntervalLabel(saved.intervalMinutes, saved.isOneShot)}\nالتشغيل القادم: $nextStr"
+                            )
+                        }
+                    }
+
+                    "list" -> {
+                        val all = database.scheduledTaskDao().getAllOnce()
+                        if (all.isEmpty()) ToolExecOutput(true, "قائمة المهام المجدولة (0)", "لا توجد مهام مجدولة حالياً.")
+                        else {
+                            val text = all.joinToString("\n\n") { t ->
+                                val st = if (t.enabled) "مفعّلة" else "متوقفة"
+                                val nxt = if (t.nextRunAtMs > 0) FileUtils.formatDateTime(t.nextRunAtMs) else "-"
+                                "ID: ${t.id} | [$st] ${t.title}\nالتكرار: ${ProactiveScheduler.formatIntervalLabel(t.intervalMinutes, t.isOneShot)} | القادم: $nxt | مرات التشغيل: ${t.runCount}\nالنص: ${t.prompt.take(180)}"
+                            }
+                            ToolExecOutput(true, "المهام المجدولة (${all.size})", text)
+                        }
+                    }
+
+                    "toggle" -> {
+                        val taskId = args["task_id"]?.jsonPrimitive?.content.orEmpty()
+                        val en = args["enabled"]?.jsonPrimitive?.booleanOrNull ?: true
+                        proactiveScheduler.setTaskEnabled(taskId, en)
+                        ToolExecOutput(true, if (en) "تفعيل مهمة مجدولة" else "إيقاف مهمة مجدولة", "تم تحديث حالة المهمة $taskId إلى ${if (en) "مفعّلة" else "متوقفة"}.")
+                    }
+
+                    "delete" -> {
+                        val taskId = args["task_id"]?.jsonPrimitive?.content.orEmpty()
+                        proactiveScheduler.deleteTask(taskId)
+                        ToolExecOutput(true, "حذف مهمة مجدولة", "تم حذف المهمة المجدولة $taskId وإلغاء منبهها.")
+                    }
+
+                    else -> ToolExecOutput(false, "إجراء غير مدعوم", "استخدم action: create | list | toggle | delete.")
+                }
+            }
+
+            "device_status" -> {
+                val (ok, report) = devicePowerTools.getDeviceStatusReport()
+                ToolExecOutput(ok, "فحص حالة الهاتف", report)
+            }
+
+            "search_chat_history" -> {
+                val q = args["query"]?.jsonPrimitive?.content.orEmpty()
+                val targetBot = args["bot_id"]?.jsonPrimitive?.content.orEmpty()
+                val lim = args["limit"]?.jsonPrimitive?.intOrNull ?: 20
+                val (ok, report) = devicePowerTools.searchChatHistory(q, targetBot, lim)
+                ToolExecOutput(ok, "بحث في المحادثات: ${q.take(28)}", report)
+            }
+
+            "device_alarm_calendar" -> {
+                val type = args["action_type"]?.jsonPrimitive?.content ?: "alarm"
+                val title = args["title"]?.jsonPrimitive?.content.orEmpty()
+                val hour = args["hour"]?.jsonPrimitive?.intOrNull
+                val minute = args["minute"]?.jsonPrimitive?.intOrNull
+                val timerSec = args["timer_seconds"]?.jsonPrimitive?.intOrNull
+                val beginMs = args["begin_time_ms"]?.jsonPrimitive?.longOrNull
+                val durMin = args["duration_minutes"]?.jsonPrimitive?.intOrNull ?: 60
+                val desc = args["description"]?.jsonPrimitive?.content.orEmpty()
+                val (ok, msg) = devicePowerTools.launchAlarmOrCalendar(type, title, hour, minute, timerSec, beginMs, durMin, desc)
+                ToolExecOutput(ok, "ساعة/تقويم: $type", msg)
+            }
+
+            "send_local_notification" -> {
+                val title = args["title"]?.jsonPrimitive?.content ?: bot.name
+                val body = args["body"]?.jsonPrimitive?.content.orEmpty()
+                val (ok, msg) = devicePowerTools.sendLocalNotification(title, body)
+                ToolExecOutput(ok, "إشعار محلي: ${title.take(24)}", msg)
+            }
+
+            // === أدوات جسر Termux الكامل والترسانة ===
             "termux_status" -> {
                 val (ok, report) = termuxBridge.getStatusAndToolsReport()
                 ToolExecOutput(ok, if (ok) "فحص جسر Termux ✓" else "Termux غير جاهز", report)
@@ -1093,7 +1329,7 @@ class AgentEngine(
                 ToolExecOutput(ok, "أتمتة المتصفح: ${urlOrPath.take(32)}", report, images)
             }
 
-            // === أدوات التحكم بالهاتف ===
+            // === أدوات التحكم بالهاتف والتطبيقات ===
             "capture_and_see_screen" -> {
                 if (acc == null) return noAccessibilityError()
                 val bmp = acc.captureScreenBitmap()
@@ -1189,22 +1425,30 @@ class AgentEngine(
             }
 
             "open_app" -> {
-                if (acc == null) return noAccessibilityError()
                 val appName = args["app_name"]?.jsonPrimitive?.content.orEmpty()
-                val resMsg = acc.openAppByName(appName)
+                val resMsg = BotAccessibilityService.openAppByNameStatic(context, appName)
                 delay(680L)
-                val (b64, tree) = grabAfterAction(acc)
+                val (b64, tree) = if (acc != null) grabAfterAction(acc) else null to ""
                 ToolExecOutput(!resMsg.startsWith("لم أجد"), "فتح تطبيق: $appName", "$resMsg\n$tree", listOfNotNull(b64?.let { "image/webp" to it }))
             }
 
             "list_installed_apps" -> {
-                if (acc == null) return noAccessibilityError()
                 val filter = args["filter_query"]?.jsonPrimitive?.content.orEmpty()
-                val apps = acc.getInstalledLaunchableApps().filter {
+                val includeSystem = args["include_system"]?.jsonPrimitive?.booleanOrNull ?: false
+                val allApps = BotAccessibilityService.queryInstalledApps(context, includeSystem = includeSystem)
+                val filtered = allApps.filter {
                     filter.isBlank() || it.appName.contains(filter, ignoreCase = true) || it.packageName.contains(filter, ignoreCase = true)
-                }.take(80)
-                val txt = apps.joinToString("\n") { "${it.appName} -> ${it.packageName}" }
-                ToolExecOutput(true, "قائمة التطبيقات (${apps.size})", txt.ifEmpty { "لا توجد نتائج" })
+                }
+                val header = "إجمالي التطبيقات الظاهرة: ${filtered.size} (من أصل ${allApps.size} | include_system=$includeSystem)\n"
+                val txt = filtered.joinToString("\n") { app ->
+                    val tags = buildList {
+                        if (app.isSystemApp) add("نظام")
+                        if (!app.isLaunchable) add("خدمة/خلفية")
+                    }.joinToString(",")
+                    if (tags.isNotEmpty()) "${app.appName} -> ${app.packageName} [$tags]"
+                    else "${app.appName} -> ${app.packageName}"
+                }.take(28_000)
+                ToolExecOutput(true, "قائمة التطبيقات (${filtered.size})", (header + txt).ifEmpty { "لا توجد نتائج مطابقة." })
             }
 
             "global_action" -> {
@@ -1259,7 +1503,7 @@ class AgentEngine(
                 ToolExecOutput(true, "قراءة الإشعارات (${items.size})", textOut)
             }
 
-            // === أدوات الطرفية ومساحة العمل الداخلية ===
+            // === أدوات الطرفية ومساحة العمل ===
             "run_terminal_command" -> {
                 val cmd = args["command"]?.jsonPrimitive?.content.orEmpty()
                 val timeoutSec = args["timeout_seconds"]?.jsonPrimitive?.intOrNull ?: 25
@@ -1418,9 +1662,9 @@ class AgentEngine(
                 } else {
                     val id = UUID.randomUUID().toString()
                     val destFile = File(FileUtils.attachmentsDir(context), "${id}_${srcFile.name}")
-                    srcFile.copyTo(destFile, overwrite = true)
+                    srcFile.inputStream().use { inp -> destFile.outputStream().use { out -> inp.copyTo(out, 64 * 1024) } }
                     val mime = FileUtils.guessMimeType(srcFile.name)
-                    generatedAttachments.add(AttachmentItem(id, destFile.absolutePath, srcFile.name, mime, destFile.length(), mime.startsWith("image/")))
+                    generatedAttachments.add(AttachmentItem(id, destFile.absolutePath, srcFile.name, mime, destFile.length(), mime.startsWith("image/") && !mime.contains("svg")))
                     ToolExecOutput(true, "إرسال ملف من مساحة العمل: ${srcFile.name}", "تم إرسال ${srcFile.name} للمستخدم في المحادثة بنجاح.")
                 }
             }
@@ -1580,7 +1824,7 @@ class AgentEngine(
                 val rawFilename = args["filename"]?.jsonPrimitive?.content ?: "document_${System.currentTimeMillis()}.txt"
                 val content = args["content"]?.jsonPrimitive?.content.orEmpty()
                 val format = args["format"]?.jsonPrimitive?.content?.lowercase() ?: rawFilename.substringAfterLast('.', "txt").lowercase()
-                val safeName = rawFilename.replace(Regex("[^a-zA-Z0-9._\\-\\u0600-\\u06FF]"), "_")
+                val safeName = FileUtils.sanitizeFileName(rawFilename)
                 val finalName = if (safeName.contains('.')) safeName else "$safeName.$format"
                 val id = UUID.randomUUID().toString()
                 val outFile = File(FileUtils.attachmentsDir(context), "${id}_$finalName")
@@ -1607,12 +1851,12 @@ class AgentEngine(
             "download_and_send_file" -> {
                 val url = args["url"]?.jsonPrimitive?.content.orEmpty()
                 val rawName = args["filename"]?.jsonPrimitive?.content ?: "download_${System.currentTimeMillis()}"
-                val safeName = rawName.replace(Regex("[^a-zA-Z0-9._\\-\\u0600-\\u06FF]"), "_")
+                val safeName = FileUtils.sanitizeFileName(rawName)
                 val id = UUID.randomUUID().toString()
                 val outFile = File(FileUtils.attachmentsDir(context), "${id}_$safeName")
                 geminiClient.downloadUrlToFile(url, outFile).fold(
                     onSuccess = { (file, mime) ->
-                        generatedAttachments.add(AttachmentItem(id, file.absolutePath, safeName, mime, file.length(), mime.startsWith("image/")))
+                        generatedAttachments.add(AttachmentItem(id, file.absolutePath, safeName, mime, file.length(), mime.startsWith("image/") && !mime.contains("svg")))
                         ToolExecOutput(true, "تنزيل وإرسال ملف: $safeName", "تم تنزيل الملف وإرساله للمستخدم بنجاح ($mime).")
                     },
                     onFailure = { err -> ToolExecOutput(false, "فشل التنزيل", err.message ?: "خطأ") }
@@ -1688,9 +1932,11 @@ class AgentEngine(
                 })
             }
             media.take(3).forEach { (m, b) ->
-                respParts.add(buildJsonObject {
-                    put("inlineData", buildJsonObject { put("mimeType", m); put("data", b) })
-                })
+                if (fileIngestionEngine.isNativeGeminiMime(m)) {
+                    respParts.add(buildJsonObject {
+                        put("inlineData", buildJsonObject { put("mimeType", m); put("data", b) })
+                    })
+                }
             }
             subContents.add(buildJsonObject {
                 put("role", "user")
@@ -1717,6 +1963,7 @@ class AgentEngine(
         list += toolSchema("code_lint_format", "فحص الكود بـ ruff أو eslint أو prettier عبر Termux", mapOf("tool" to "STRING", "target_path" to "STRING"), listOf("tool", "target_path"))
         list += toolSchema("inspect_image", "فحص صورة بصرياً", mapOf("path" to "STRING"), listOf("path"))
         list += toolSchema("memory_search", "بحث في الذاكرة الدائمة", mapOf("query" to "STRING"))
+        list += toolSchema("search_chat_history", "بحث في المحادثات السابقة", mapOf("query" to "STRING"), listOf("query"))
         if (allowWeb) {
             list += toolSchema("web_search", "بحث ويب", mapOf("query" to "STRING"), listOf("query"))
             list += toolSchema("fetch_webpage", "قراءة رابط ويب", mapOf("url" to "STRING"), listOf("url"))
@@ -1757,34 +2004,47 @@ class AgentEngine(
         return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
     }
 
-    private fun buildDynamicSystemInstruction(bot: BotEntity): String {
+    private suspend fun buildDynamicSystemInstruction(bot: BotEntity): String {
         val accActive = BotAccessibilityService.isRunning.value
         val tmInstalled = termuxBridge.isTermuxInstalled()
         val tmPerm = termuxBridge.isRunCommandPermissionGranted()
         val dm = context.resources.displayMetrics
+        val topMemories = runCatching { memoryAndTaskEngine.getTopImportantMemoriesPrompt(limit = 8) }.getOrDefault("")
         return buildString {
             append(bot.systemPrompt.trim())
             append("\n\n[بيئة التشغيل والترسانة الهندسية الكاملة]")
-            append("\n• الجهاز: Realme GT Master Edition • Android 13 (arm64-v8a) | الدقة: ${dm.widthPixels}x${dm.heightPixels} | راعِ ترشيد الـ RAM عند تشغيل المهام الثقيلة.")
-            append("\n• التحكم بالهاتف: ${if (accActive) "نشط وجاهز (الإيماءات، الإشعارات، الحافظة، Intent)" else "غير مفعل"}")
-            append("\n• جسر Termux الرسمي (RUN_COMMAND): ${when {
-                tmInstalled && tmPerm -> "متصل ومصرح به ✓ (استخدم termux_status لفحص الأدوات المثبتة، وtermux_fs للوصول لكل ملفات ~/ و\$PREFIX/، وtermux_exec لأوامر Linux/ARM64، وtermux_transfer لنقل الملفات بين workspace وTermux!)"
-                tmInstalled -> "مثبت لكن يحتاج منح صلاحية RUN_COMMAND وتفعيل allow-external-apps = true من شاشة الصلاحيات."
+            append("\n• الجهاز: Realme GT Master Edition • Android 13 (arm64-v8a) | الدقة: ${dm.widthPixels}x${dm.heightPixels}")
+            append("\n• التحكم بالهاتف: ${if (accActive) "نشط وجاهز" else "غير مفعل"} (ملاحظة: list_installed_apps وopen_app وdevice_status وdevice_alarm_calendar وschedule_task تعمل دائماً حتى بدون خدمة إمكانية الوصول!)")
+            append("\n• جسر Termux الرسمي: ${when {
+                tmInstalled && tmPerm -> "متصل ومصرح به ✓"
+                tmInstalled -> "مثبت لكن يحتاج منح صلاحية RUN_COMMAND وتفعيل allow-external-apps = true."
                 else -> "غير مثبت."
             }}")
-            if (bot.codingToolsEnabled) {
-                append("\n• ترسانة التطوير والتحليل: `termux_exec`/`termux_fs`/`termux_transfer`/`termux_background`/`termux_setup_tools`، `git_tool` الحقيقي، `run_python` (يدعم Pyodide 3.12 المصلَح + termux الأصلي)، `run_typescript_check` (ES2022 + DOM كامل)، `run_esbuild_bundle` (esbuild-wasm أو Termux)، `media_ocr_tool` (FFmpeg/FFprobe/ImageMagick/Tesseract عربي+إنجليزي)، `android_apk_build` (aapt2+javac/ecj+d8/dx+zipalign+apksigner)، `adb_tool` (Wireless ADB)، `code_lint_format` (ruff/eslint/prettier)، `browser_automate` (أتمتة متصفح Chromium بالتفاعل المتتالي + التقاط Network/Console)، `webview_test_render`، `workspace_patch_file`/`grep`/`tree`/`snapshot_diff`، `sqlite_query`/`json_query`/`parse_document`، `github_tool`.")
+            append("\n• الأدوات الاستباقية والجديدة: `schedule_task` (جدولة رسائل ومهام تلقائية كل كم ساعة أو مرة واحدة حتى عند قفل الشاشة)، `device_status` (البطارية/الحرارة/RAM/التخزين/الشبكة/الوقت)، `search_chat_history` (البحث في كل المحادثات)، `device_alarm_calendar` (منبه/مؤقت/تقويم)، `send_local_notification`.")
+            append("\n• الملفات الضخمة والأرشيفات: أي ملف يرسله المستخدم يُنسخ تلقائياً إلى `workspace/uploads/` وملفات `.zip` تُفك تلقائياً إلى `workspace/uploads_extracted/<name>/`! استخدم `workspace_tree`, `workspace_read_file`, `workspace_grep`, `workspace_patch_file` ثم أعد الضغط بـ `workspace_manage(action='zip')` وأرسله بـ `workspace_send_file_to_chat`!")
+            append("\n\n[قدرات الرسم والتصوير البصري المباشر داخل الرسالة]")
+            append("\nيمكنك رسم كل ما يلي مباشرة داخل رسائلك دون الحاجة لمكتبات خارجية (كلها قابلة للتكبير بأصبعين وحفظ PNG):")
+            append("\n1) **جداول Markdown** القياسية (`| عمود | عمود |` ثم `|---|---|`).")
+            append("\n2) **رسوم بيانية تفاعلية** داخل ```chart JSON بالأنواع `bar`, `horizontal_bar`, `line`, `area`, `pie`, `donut`, `radar`, `scatter`, `progress`.")
+            append("\n   مثال: {\"type\":\"bar\",\"title\":\"المبيعات\",\"labels\":[\"يناير\",\"فبراير\"],\"series\":[{\"name\":\"2026\",\"values\":[120,185]}]}")
+            append("\n3) **جميع الأشكال الهندسية والمخططات** داخل ```geometry JSON (width, height, showGrid, showAxes, shapes:[...]) وتدعم: `line`, `arrow`, `rect`, `circle`, `ellipse`, `triangle`, `polygon`, `diamond`, `star`, `arc`, `bezier`, `angle`, `point`, `text`.")
+            append("\n4) **مخططات التدفق Mermaid** داخل ```mermaid (`flowchart TD/LR`, `graph`, `pie`, `sequenceDiagram`).")
+            append("\n5) **رسومات SVG متجهة** داخل ```svg (`<svg viewBox=\"...\">...</svg>`).")
+            append("\nاستخدم هذه الرسومات والجداول تلقائياً كلما ساعدت في توضيح الإجابة أو المقارنات أو الهندسة أو الشرح!")
+            if (topMemories.isNotBlank()) {
+                append("\n\n$topMemories")
             }
-            if (bot.webSearchEnabled) {
-                append("\n• الويب: `web_search` متعدد المصادر، `fetch_webpage`، و`fetch_rendered_webpage`.")
-            }
-            append("\n• التنظيم والذاكرة: ذاكرة دائمة FTS4 (`memory_save`/`memory_search`)، متتبع خطط (`task_tracker`)، ووكيل فرعي (`spawn_subagent`).")
-            append("\n• قواعد العمل الذهبية: (1) إذا كان Termux متاحاً وفيه الأداة الأصلية (python3, git, rg, ffmpeg, esbuild, clang...) ففضّله للمهام الثقيلة لأنه يعمل خارج عملية التطبيق وبسرعة ARM64 أصلية. (2) عند تعديل الملفات استخدم `workspace_patch_file` أو `termux_fs(patch)` بدلاً من إعادة كتابة الملف كاملاً. (3) عند بناء صفحة أو تطبيق ويب اختبره عبر `browser_automate` أو `webview_test_render` للتحقق بصرياً ومن خلوه من أخطاء Console/Network قبل التسليم. (4) ضع الأكواد دائماً داخل ```lang ... ```.")
+            append("\n\n• قواعد ذهبية: عند تعديل ملفات استخدم `workspace_patch_file` بدلاً من إعادة كتابتها كاملة. وضع دائماً الأكواد داخل ```lang ... ```.")
         }
     }
 
     private fun describeToolAction(name: String): String {
         return when (name) {
+            "schedule_task" -> "يدير الجدولة التلقائية للمهام والرسائل..."
+            "device_status" -> "يفحص حالة الهاتف (البطارية/RAM/التخزين/الشبكة)..."
+            "search_chat_history" -> "يبحث في سجل المحادثات السابقة..."
+            "device_alarm_calendar" -> "يضبط منبهاً / مؤقتاً / موعد تقويم..."
+            "send_local_notification" -> "يرسل إشعاراً فورياً للمستخدم..."
             "termux_status" -> "يفحص جسر Termux وأدوات Linux..."
             "termux_exec" -> "ينفّذ أمراً في بيئة Termux ARM64..."
             "termux_fs" -> "يتعامل مع ملفات Termux..."
@@ -1804,7 +2064,7 @@ class AgentEngine(
             "click_by_text" -> "ينقر على العنصر المطلوب..."
             "input_text" -> "يكتب النص على الهاتف..."
             "open_app" -> "يفتح التطبيق..."
-            "list_installed_apps" -> "يفحص التطبيقات المثبتة..."
+            "list_installed_apps" -> "يفحص جميع التطبيقات المثبتة..."
             "global_action" -> "ينفذ زر النظام..."
             "clipboard_get", "clipboard_set" -> "يتعامل مع الحافظة..."
             "launch_intent" -> "يشغّل رابطاً أو شاشة نظام..."
@@ -1838,6 +2098,15 @@ class AgentEngine(
     private fun buildToolDeclarations(bot: BotEntity, includeSubAgent: Boolean): JsonArray {
         val list = mutableListOf<JsonObject>()
 
+        // أدوات استباقية وقوة تعمل دائماً
+        list += toolSchema("schedule_task", "جدولة رسائل ومهام تلقائية ينفذها ويرسلها المساعد من تلقاء نفسه كل عدد دقائق/ساعات أو لمرة واحدة حتى مع قفل الشاشة (action: create|update|list|toggle|delete).", mapOf("action" to "STRING", "task_id" to "STRING", "title" to "STRING", "prompt" to "STRING", "interval_minutes" to "INTEGER", "is_one_shot" to "BOOLEAN", "enabled" to "BOOLEAN", "send_notification" to "BOOLEAN", "speak_out_loud" to "BOOLEAN", "first_delay_minutes" to "INTEGER"), listOf("action"))
+        list += toolSchema("device_status", "تقرير لحظي شامل عن الهاتف: البطارية، الحرارة، الشحن، RAM، التخزين الداخلي، الشبكة/VPN، الشاشة والسطوع، الصوت، والوقت.")
+        list += toolSchema("search_chat_history", "البحث عن أي معلومة أو كود عبر سجل جميع المحادثات السابقة.", mapOf("query" to "STRING", "bot_id" to "STRING", "limit" to "INTEGER"), listOf("query"))
+        list += toolSchema("device_alarm_calendar", "ضبط منبه (alarm) أو مؤقت (timer) أو إضافة حدث للتقويم (calendar).", mapOf("action_type" to "STRING", "title" to "STRING", "hour" to "INTEGER", "minute" to "INTEGER", "timer_seconds" to "INTEGER", "begin_time_ms" to "INTEGER", "duration_minutes" to "INTEGER", "description" to "STRING"), listOf("action_type", "title"))
+        list += toolSchema("send_local_notification", "يرسل إشعاراً فورياً مخصصاً إلى شريط إشعارات الهاتف.", mapOf("title" to "STRING", "body" to "STRING"), listOf("title", "body"))
+        list += toolSchema("list_installed_apps", "يسرد جميع التطبيقات المثبتة على الهاتف بالكامل (يعمل حتى دون خدمة إمكانية الوصول). مرّر include_system=true لإظهار حزم النظام أيضاً.", mapOf("filter_query" to "STRING", "include_system" to "BOOLEAN"))
+        list += toolSchema("open_app", "يفتح أي تطبيق مثبت بالاسم أو اسم الحزمة (يدعم الأسماء العربية والإنجليزية).", mapOf("app_name" to "STRING"), listOf("app_name"))
+
         if (bot.phoneControlEnabled) {
             list += toolSchema("capture_and_see_screen", "يلتقط لقطة شاشة لحظية ويقرأ عناصر الواجهة الحالية.")
             list += toolSchema("tap_coordinates", "ينقر بإحداثيات الشاشة الحقيقية (x, y).", mapOf("x" to "NUMBER", "y" to "NUMBER"), listOf("x", "y"))
@@ -1848,39 +2117,35 @@ class AgentEngine(
             list += toolSchema("click_by_text", "ينقر على عنصر بالنص أو الوصف.", mapOf("text" to "STRING"), listOf("text"))
             list += toolSchema("input_text", "يكتب نصاً داخل الحقل المفعّل.", mapOf("text" to "STRING", "replace_existing" to "BOOLEAN", "submit_enter" to "BOOLEAN"), listOf("text"))
             list += toolSchema("scroll_screen", "يمرر الشاشة: up, down, left, right.", mapOf("direction" to "STRING"), listOf("direction"))
-            list += toolSchema("open_app", "يفتح تطبيقاً مثبتاً.", mapOf("app_name" to "STRING"), listOf("app_name"))
-            list += toolSchema("list_installed_apps", "يسرد التطبيقات المثبتة.", mapOf("filter_query" to "STRING"))
             list += toolSchema("global_action", "أزرار النظام: back, home, recents, notifications, quick_settings.", mapOf("action" to "STRING"), listOf("action"))
             list += toolSchema("wait_seconds", "ينتظر ثواني ثم يقرأ الشاشة.", mapOf("seconds" to "INTEGER"), listOf("seconds"))
             list += toolSchema("clipboard_get", "يقرأ الحافظة.")
             list += toolSchema("clipboard_set", "ينسخ نصاً إلى الحافظة.", mapOf("text" to "STRING"), listOf("text"))
-            list += toolSchema("launch_intent", "يفتح رابطاً عميقاً أو شاشة إعدادات (url|settings|dial|share_text).", mapOf("action_type" to "STRING", "target" to "STRING", "extra_text" to "STRING"), listOf("action_type", "target"))
+            list += toolSchema("launch_intent", "يفتح رابطاً/رسالة/إيميل/خرائط/إعدادات (url|settings|dial|sms|mailto|geo|share_text).", mapOf("action_type" to "STRING", "target" to "STRING", "extra_text" to "STRING"), listOf("action_type", "target"))
             list += toolSchema("get_notifications", "يقرأ أحدث الإشعارات الملتقطة.", mapOf("limit" to "INTEGER", "package_filter" to "STRING", "clear_after" to "BOOLEAN"))
         }
 
         if (bot.codingToolsEnabled) {
-            // === جسر Termux الكامل والأدوات الجديدة ===
             list += toolSchema("termux_status", "يفحص اتصال جسر Termux والصلاحية وتخزين ~/storage وجميع الأدوات المثبتة والمفقودة.")
-            list += toolSchema("termux_exec", "ينفذ أوامر Linux/ARM64 الحقيقية داخل Termux بجلسة مستمرة تحفظ cd وexport وتحمي من حد Binder 100KB (يحفظ المخرجات الضخمة في ~/.monolith_logs/).", mapOf("command" to "STRING", "timeout_seconds" to "INTEGER", "workdir" to "STRING", "stdin" to "STRING", "open_in_termux_ui" to "BOOLEAN", "reset_session" to "BOOLEAN"), listOf("command"))
-            list += toolSchema("termux_fs", "وصول كامل لجميع ملفات Termux (~/ و\$PREFIX/ و~/storage/): list, tree, stat, read, write, append, patch, grep (يفضّل rg), find (يفضّل fd), mkdir, delete, move, copy, chmod.", mapOf("action" to "STRING", "path" to "STRING", "dest_path" to "STRING", "content" to "STRING", "old_text" to "STRING", "new_text" to "STRING", "pattern" to "STRING", "start_line" to "INTEGER", "end_line" to "INTEGER", "max_depth" to "INTEGER", "mode" to "STRING"), listOf("action", "path"))
-            list += toolSchema("termux_transfer", "ينقل أي ملف (نصي أو ثنائي) بين workspace وTermux مع تحقق SHA-256 (direction: workspace_to_termux | termux_to_workspace).", mapOf("direction" to "STRING", "workspace_path" to "STRING", "termux_path" to "STRING"), listOf("direction", "workspace_path", "termux_path"))
+            list += toolSchema("termux_exec", "ينفذ أوامر Linux/ARM64 الحقيقية داخل Termux بجلسة مستمرة.", mapOf("command" to "STRING", "timeout_seconds" to "INTEGER", "workdir" to "STRING", "stdin" to "STRING", "open_in_termux_ui" to "BOOLEAN", "reset_session" to "BOOLEAN"), listOf("command"))
+            list += toolSchema("termux_fs", "وصول كامل لجميع ملفات Termux: list, tree, stat, read, write, append, patch, grep, find, mkdir, delete, move, copy, chmod.", mapOf("action" to "STRING", "path" to "STRING", "dest_path" to "STRING", "content" to "STRING", "old_text" to "STRING", "new_text" to "STRING", "pattern" to "STRING", "start_line" to "INTEGER", "end_line" to "INTEGER", "max_depth" to "INTEGER", "mode" to "STRING"), listOf("action", "path"))
+            list += toolSchema("termux_transfer", "ينقل أي ملف بين workspace وTermux مع تحقق SHA-256.", mapOf("direction" to "STRING", "workspace_path" to "STRING", "termux_path" to "STRING"), listOf("direction", "workspace_path", "termux_path"))
             list += toolSchema("termux_background", "يدير العمليات والخوادم الطويلة في خلفية Termux: start, list, read_log, stop.", mapOf("action" to "STRING", "command" to "STRING", "process_id" to "STRING", "tail_lines" to "INTEGER"), listOf("action"))
-            list += toolSchema("termux_setup_tools", "يثبّت حزم الترسانة تلقائياً داخل Termux: core, dev, web, media, ocr (يشمل العربية ara.traineddata), android_build (يشمل android-33.jar), network (ssh/rsync/adb), search (rg/fd/ruff/eslint/prettier), all.", mapOf("suite" to "STRING"), listOf("suite"))
-            list += toolSchema("git_tool", "ينفّذ أوامر Git الحقيقية محلياً عبر Termux (clone, status, diff, log, branch, commit, push, pull, rebase, stash...).", mapOf("args" to "STRING", "target_dir" to "STRING", "timeout_seconds" to "INTEGER"), listOf("args"))
-            list += toolSchema("run_esbuild_bundle", "يحزّم ويصغّر مشاريع JS/TS/JSX/CSS بـ esbuild (runtime: wasm المدمج أو termux الأصلي).", mapOf("entry_file" to "STRING", "output_file" to "STRING", "minify" to "BOOLEAN", "format" to "STRING", "runtime" to "STRING"), listOf("entry_file", "output_file"))
-            list += toolSchema("media_ocr_tool", "معالجة فيديو/صوت/صور وقراءة نصوص OCR عربي+إنجليزي عبر Termux (tool: ffmpeg | ffprobe | magick | ocr).", mapOf("tool" to "STRING", "input_path" to "STRING", "output_path" to "STRING", "args" to "STRING", "ocr_langs" to "STRING", "is_termux_path" to "BOOLEAN"), listOf("tool", "input_path"))
-            list += toolSchema("android_apk_build", "يبني ويوقّع ملف APK كامل من مشروع Android/Java داخل Termux (aapt2 + javac/ecj + d8/dx + zipalign + apksigner) ويرسله للمحادثة.", mapOf("project_dir" to "STRING", "output_apk_name" to "STRING", "send_to_chat" to "BOOLEAN"), listOf("project_dir"))
-            list += toolSchema("adb_tool", "يتعامل مع Wireless ADB عبر Termux android-tools (devices, pair, connect, shell logcat -d -t 80, install, dumpsys...).", mapOf("args" to "STRING"), listOf("args"))
-            list += toolSchema("code_lint_format", "يفحص وينسّق الكود بـ ruff (Python) أو eslint/prettier (JS/TS/JSON/HTML/CSS) عبر Termux.", mapOf("tool" to "STRING", "target_path" to "STRING", "fix" to "BOOLEAN", "is_termux_path" to "BOOLEAN"), listOf("tool", "target_path"))
-            list += toolSchema("browser_automate", "أتمتة متصفح Chromium كاملة بالتفاعل المتتالي (wait, wait_for, click, type, select, scroll, eval, goto, screenshot) مع التقاط مستمر لطلبات fetch/XHR وConsole وأخطاء JS وصورة الشاشة.", mapOf("url_or_path" to "STRING", "actions" to "ACTIONS_ARRAY", "viewport_width" to "INTEGER", "viewport_height" to "INTEGER", "capture_screenshot" to "BOOLEAN", "timeout_seconds" to "INTEGER"), listOf("url_or_path"))
+            list += toolSchema("termux_setup_tools", "يثبّت حزم الترسانة داخل Termux: core, dev, web, media, ocr, android_build, network, search, all.", mapOf("suite" to "STRING"), listOf("suite"))
+            list += toolSchema("git_tool", "ينفّذ أوامر Git الحقيقية محلياً عبر Termux.", mapOf("args" to "STRING", "target_dir" to "STRING", "timeout_seconds" to "INTEGER"), listOf("args"))
+            list += toolSchema("run_esbuild_bundle", "يحزّم ويصغّر مشاريع JS/TS/JSX/CSS بـ esbuild.", mapOf("entry_file" to "STRING", "output_file" to "STRING", "minify" to "BOOLEAN", "format" to "STRING", "runtime" to "STRING"), listOf("entry_file", "output_file"))
+            list += toolSchema("media_ocr_tool", "معالجة فيديو/صوت/صور وقراءة نصوص OCR عربي+إنجليزي عبر Termux.", mapOf("tool" to "STRING", "input_path" to "STRING", "output_path" to "STRING", "args" to "STRING", "ocr_langs" to "STRING", "is_termux_path" to "BOOLEAN"), listOf("tool", "input_path"))
+            list += toolSchema("android_apk_build", "يبني ويوقّع ملف APK كامل من مشروع Android/Java داخل Termux.", mapOf("project_dir" to "STRING", "output_apk_name" to "STRING", "send_to_chat" to "BOOLEAN"), listOf("project_dir"))
+            list += toolSchema("adb_tool", "يتعامل مع Wireless ADB عبر Termux android-tools.", mapOf("args" to "STRING"), listOf("args"))
+            list += toolSchema("code_lint_format", "يفحص وينسّق الكود بـ ruff أو eslint أو prettier عبر Termux.", mapOf("tool" to "STRING", "target_path" to "STRING", "fix" to "BOOLEAN", "is_termux_path" to "BOOLEAN"), listOf("tool", "target_path"))
+            list += toolSchema("browser_automate", "أتمتة متصفح Chromium بالتفاعل المتتالي مع التقاط Network/Console وصورة الشاشة.", mapOf("url_or_path" to "STRING", "actions" to "ACTIONS_ARRAY", "viewport_width" to "INTEGER", "viewport_height" to "INTEGER", "capture_screenshot" to "BOOLEAN", "timeout_seconds" to "INTEGER"), listOf("url_or_path"))
 
-            // === الأدوات الداخلية المصلحة ===
-            list += toolSchema("run_terminal_command", "ينفذ أوامر Android Shell داخلية في جلسة مستمرة تحفظ cd وexport (دوال javac/dx محمية من خطأ SELinux 126).", mapOf("command" to "STRING", "timeout_seconds" to "INTEGER", "reset_session" to "BOOLEAN"), listOf("command"))
+            list += toolSchema("run_terminal_command", "ينفذ أوامر Android Shell داخلية في جلسة مستمرة.", mapOf("command" to "STRING", "timeout_seconds" to "INTEGER", "reset_session" to "BOOLEAN"), listOf("command"))
             list += toolSchema("run_terminal_background", "يدير العمليات في خلفية التطبيق: start, list, read_log, stop.", mapOf("action" to "STRING", "command" to "STRING", "process_id" to "STRING", "tail_lines" to "INTEGER"), listOf("action"))
-            list += toolSchema("run_python", "يشغّل Python 3 — runtime='pyodide' (Pyodide 3.12 المصلَح + مزامنة workspace + صور matplotlib) أو runtime='termux' (Python ARM64 الأصلي السريع).", mapOf("code" to "STRING", "packages" to "ARRAY", "reset_session" to "BOOLEAN", "timeout_seconds" to "INTEGER", "runtime" to "STRING"), listOf("code"))
-            list += toolSchema("run_javascript_eval", "يشغّل JavaScript (async/await) مع وصول كامل لملفات workspace عبر MonolithFS.", mapOf("code" to "STRING"), listOf("code"))
-            list += toolSchema("run_typescript_check", "يفحص أخطاء TypeScript 5.6 ويترجمه مع تمرير كامل مكتبات ES2022 + DOM + Node shim.", mapOf("entry_or_code" to "STRING", "emit_js" to "BOOLEAN"), listOf("entry_or_code"))
-            list += toolSchema("webview_test_render", "يختبر صفحة HTML/CSS/JS في WebView، يشغّل test_script، يجلب أخطاء Console، ويلتقط لقطة شاشة بصرية.", mapOf("relative_path" to "STRING", "html_content" to "STRING", "test_script" to "STRING", "wait_ms" to "INTEGER", "viewport_width" to "INTEGER", "viewport_height" to "INTEGER"))
+            list += toolSchema("run_python", "يشغّل Python 3 (pyodide أو termux).", mapOf("code" to "STRING", "packages" to "ARRAY", "reset_session" to "BOOLEAN", "timeout_seconds" to "INTEGER", "runtime" to "STRING"), listOf("code"))
+            list += toolSchema("run_javascript_eval", "يشغّل JavaScript مع وصول كامل لملفات workspace عبر MonolithFS.", mapOf("code" to "STRING"), listOf("code"))
+            list += toolSchema("run_typescript_check", "يفحص أخطاء TypeScript ويترجمه.", mapOf("entry_or_code" to "STRING", "emit_js" to "BOOLEAN"), listOf("entry_or_code"))
+            list += toolSchema("webview_test_render", "يختبر صفحة HTML/CSS/JS في WebView ويلتقط لقطة شاشة بصرية.", mapOf("relative_path" to "STRING", "html_content" to "STRING", "test_script" to "STRING", "wait_ms" to "INTEGER", "viewport_width" to "INTEGER", "viewport_height" to "INTEGER"))
             list += toolSchema("workspace_write_file", "يكتب أو يُنشئ ملفاً في مساحة العمل.", mapOf("path" to "STRING", "content" to "STRING", "append" to "BOOLEAN"), listOf("path", "content"))
             list += toolSchema("workspace_patch_file", "يعدّل أجزاء محددة من ملف دون إعادة كتابته كاملاً.", mapOf("path" to "STRING", "edits" to "PATCH_EDITS_ARRAY", "start_line" to "INTEGER", "end_line" to "INTEGER", "replacement" to "STRING"), listOf("path"))
             list += toolSchema("workspace_read_file", "يقرأ أسطراً مرقمة من ملف في مساحة العمل.", mapOf("path" to "STRING", "start_line" to "INTEGER", "end_line" to "INTEGER"), listOf("path"))
@@ -1894,13 +2159,13 @@ class AgentEngine(
             list += toolSchema("json_query", "يفحص ويستعلم مسارات JSON.", mapOf("target_or_raw" to "STRING", "expression" to "STRING"), listOf("target_or_raw"))
             list += toolSchema("parse_document", "يستخرج النص والجداول/صور الصفحات من PDF, DOCX, XLSX, PPTX, ZIP.", mapOf("path" to "STRING", "page_start" to "INTEGER", "page_end" to "INTEGER", "render_pdf_pages" to "BOOLEAN"), listOf("path"))
             list += toolSchema("github_tool", "يتعامل مع GitHub API مباشرة.", mapOf("action" to "STRING", "owner" to "STRING", "repo" to "STRING", "path" to "STRING", "query" to "STRING", "ref" to "STRING", "content" to "STRING", "commit_message" to "STRING", "token" to "STRING"), listOf("action"))
-            list += toolSchema("setup_dev_tools", "يفحص أو يثبّت الأدوات المدمجة: inspect, install_all, install_pyodide, install_typescript, install_esbuild, install_android_jar, install_ecj, install_dx.", mapOf("action" to "STRING"), listOf("action"))
+            list += toolSchema("setup_dev_tools", "يفحص أو يثبّت الأدوات المدمجة.", mapOf("action" to "STRING"), listOf("action"))
         }
 
         list += toolSchema("plan_task_steps", "ينشئ خطة خطوات مرقمة.", mapOf("goal" to "STRING", "steps" to "ARRAY"), listOf("goal", "steps"))
         list += toolSchema("task_tracker", "يدير حالة خطوات المهمة.", mapOf("action" to "STRING", "goal" to "STRING", "steps" to "ARRAY", "step_index" to "INTEGER", "status" to "STRING", "notes" to "STRING"), listOf("action"))
         list += toolSchema("memory_save", "يحفظ معلومة في الذاكرة الدائمة SQLite FTS4.", mapOf("title" to "STRING", "content" to "STRING", "category" to "STRING", "tags" to "STRING", "importance" to "INTEGER"), listOf("title", "content"))
-        list += toolSchema("memory_search", "يبحث في الذاكرة الدائمة (FTS4).", mapOf("query" to "STRING", "category" to "STRING", "limit" to "INTEGER"))
+        list += toolSchema("memory_search", "يبحث في الذاكرة الدائمة ويعرض مسارات الملفات والصور المحفوظة يدوياً.", mapOf("query" to "STRING", "category" to "STRING", "limit" to "INTEGER"))
         list += toolSchema("memory_delete", "يحذف مدخلاً من الذاكرة الدائمة.", mapOf("memory_id" to "INTEGER"), listOf("memory_id"))
 
         if (includeSubAgent) {
@@ -1914,9 +2179,9 @@ class AgentEngine(
             list += toolSchema("download_and_send_file", "ينزّل ملفاً أو صورة من رابط ويرسله في المحادثة.", mapOf("url" to "STRING", "filename" to "STRING"), listOf("url", "filename"))
         }
 
-        list += toolSchema("inspect_image", "يفحص أي صورة بصرياً بدقة عالية.", mapOf("path" to "STRING"), listOf("path"))
+        list += toolSchema("inspect_image", "يفحص أي صورة بصرياً بدقة عالية (بما في ذلك صور memory_vault).", mapOf("path" to "STRING"), listOf("path"))
         list += toolSchema("inspect_media", "يحلل الصوت أو يستخرج إطارات الفيديو.", mapOf("path" to "STRING", "frame_count" to "INTEGER"), listOf("path"))
-        list += toolSchema("create_and_send_file", "ينشئ ملفاً (txt, md, json, csv, html, pdf) ويرسله في المحادثة.", mapOf("filename" to "STRING", "content" to "STRING", "format" to "STRING"), listOf("filename", "content"))
+        list += toolSchema("create_and_send_file", "ينشئ ملفاً ويرسله في المحادثة.", mapOf("filename" to "STRING", "content" to "STRING", "format" to "STRING"), listOf("filename", "content"))
         list += toolSchema("generate_and_send_image", "يولّد صورة من وصف نصي ويرسلها للمستخدم.", mapOf("prompt" to "STRING"), listOf("prompt"))
 
         return JsonArray(list)

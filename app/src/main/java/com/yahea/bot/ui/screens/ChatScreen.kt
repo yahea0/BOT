@@ -106,6 +106,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -151,6 +152,7 @@ fun ChatScreen(viewModel: MainViewModel) {
     val accessibilityEnabled by viewModel.accessibilityEnabled.collectAsState()
     val overlayEnabled by viewModel.overlayEnabled.collectAsState()
     val batteryIgnored by viewModel.batteryOptimizationIgnored.collectAsState()
+    val exactAlarmGranted by viewModel.exactAlarmGranted.collectAsState()
     val termuxInstalled by viewModel.termuxInstalled.collectAsState()
     val termuxPermissionGranted by viewModel.termuxPermissionGranted.collectAsState()
     val googleLoggedIn by viewModel.googleAccountLoggedIn.collectAsState()
@@ -284,6 +286,7 @@ fun ChatScreen(viewModel: MainViewModel) {
                             viewModel.refreshWorkspaceFiles()
                             viewModel.inspectToolchain()
                             viewModel.refreshTermuxStatus(runLiveProbe = false)
+                            viewModel.refreshPermissionsState()
                             showTerminalWorkspaceDialog = true
                         },
                         onOpenGoogleLogin = { showGoogleLoginDialog = true },
@@ -322,18 +325,19 @@ fun ChatScreen(viewModel: MainViewModel) {
                                         onImageClick = { previewImageAttachment = it },
                                         onCopyCode = { code ->
                                             FileUtils.copyToClipboard(context, "Code", code)
-                                            viewModel.showToast("تم نسخ الكود.")
+                                            viewModel.showToast("تم نسخ المحتوى.")
                                         },
                                         onPreviewHtml = { html, title ->
                                             htmlPreviewData = title to html
                                         },
                                         onViewFullCode = { title, code ->
-                                            val lang = if (title.contains("HTML", true)) "html" else "txt"
+                                            val lang = if (title.contains("HTML", true)) "html" else if (title.contains("SVG", true)) "svg" else "txt"
                                             fullCodeData = Triple(title, lang, code)
                                         },
                                         onSaveCodeAsFile = { lang, code ->
                                             viewModel.exportCodeBlockAsFile(lang, code)
                                         },
+                                        onToast = { viewModel.showToast(it) },
                                         onSaveAttachment = { att ->
                                             val saved = FileUtils.saveToDeviceDownloadsOrGallery(
                                                 context,
@@ -379,11 +383,12 @@ fun ChatScreen(viewModel: MainViewModel) {
                                             },
                                             onCopyCode = { code ->
                                                 FileUtils.copyToClipboard(context, "Code", code)
-                                                viewModel.showToast("تم نسخ الكود.")
+                                                viewModel.showToast("تم نسخ المحتوى.")
                                             },
                                             onPreviewHtml = { html, title -> htmlPreviewData = title to html },
                                             onViewFullCode = { title, code -> fullCodeData = Triple(title, "txt", code) },
                                             onSaveCodeAsFile = { lang, code -> viewModel.exportCodeBlockAsFile(lang, code) },
+                                            onToast = { viewModel.showToast(it) },
                                             onStop = { viewModel.stopAgentOrSpeech() }
                                         )
                                     }
@@ -392,6 +397,7 @@ fun ChatScreen(viewModel: MainViewModel) {
                         }
                     }
 
+                    // بطاقة الاستكمال بتنسيق عربي/إنجليزي سليم ومنظم
                     AnimatedVisibility(visible = !agentState.isRunning && agentState.canResume) {
                         GlassContainer(
                             shape = RoundedCornerShape(18.dp),
@@ -413,12 +419,18 @@ fun ChatScreen(viewModel: MainViewModel) {
                                         fontWeight = FontWeight.Bold,
                                         fontSize = 13.sp
                                     )
+                                    val cleanSummary = agentState.resumeErrorMessage
+                                        ?.replace(Regex("\\s+"), " ")
+                                        ?.trim()
+                                        ?.take(220)
+                                        ?: "اضغط لاستكمال العمل من حيث انقطع تماماً دون إعادة."
                                     Text(
-                                        text = agentState.resumeErrorMessage?.take(140)
-                                            ?: "اضغط لاستكمال العمل من حيث انقطع تماماً دون إعادة.",
+                                        text = cleanSummary,
                                         color = MonoColors.WhiteSecondary,
                                         fontSize = 11.sp,
-                                        softWrap = true
+                                        lineHeight = 16.sp,
+                                        softWrap = true,
+                                        style = TextStyle(textDirection = TextDirection.ContentOrRtl)
                                     )
                                 }
                                 GlassPrimaryButton(
@@ -563,7 +575,7 @@ fun ChatScreen(viewModel: MainViewModel) {
                                             }
                                         )
                                         DropdownMenuItem(
-                                            text = { Text("إرسال ملف (PDF / DOCX / XLSX / HTML / فيديو / صوت)", color = MonoColors.PureWhite) },
+                                            text = { Text("إرسال أي ملف (ZIP / PDF / DOCX / XLSX / APK / كود / وسائط)", color = MonoColors.PureWhite) },
                                             leadingIcon = { Icon(Icons.Default.AttachFile, null, tint = MonoColors.PureWhite) },
                                             onClick = {
                                                 showAttachMenu = false
@@ -718,6 +730,7 @@ fun ChatScreen(viewModel: MainViewModel) {
                     accessibilityEnabled = accessibilityEnabled,
                     overlayEnabled = overlayEnabled,
                     batteryIgnored = batteryIgnored,
+                    exactAlarmGranted = exactAlarmGranted,
                     isHudRunning = isHudRunning,
                     termuxInstalled = termuxInstalled,
                     termuxPermissionGranted = termuxPermissionGranted,
@@ -748,6 +761,7 @@ fun ChatScreen(viewModel: MainViewModel) {
                     viewModel = viewModel,
                     onPreviewHtml = { title, html -> htmlPreviewData = title to html },
                     onViewCode = { title, code -> fullCodeData = Triple(title, "txt", code) },
+                    onPreviewImage = { att -> previewImageAttachment = att },
                     onDismiss = { showTerminalWorkspaceDialog = false }
                 )
             }
@@ -853,6 +867,7 @@ private fun LiveStreamingBubble(
     onPreviewHtml: (String, String) -> Unit,
     onViewFullCode: (String, String) -> Unit,
     onSaveCodeAsFile: (String, String) -> Unit,
+    onToast: (String) -> Unit,
     onStop: () -> Unit
 ) {
     val infiniteTransition = rememberInfiniteTransition(label = "ai_studio_pulse")
@@ -986,7 +1001,8 @@ private fun LiveStreamingBubble(
                         onCopyCode = onCopyCode,
                         onPreviewHtml = onPreviewHtml,
                         onViewFullCode = onViewFullCode,
-                        onSaveCodeAsFile = onSaveCodeAsFile
+                        onSaveCodeAsFile = onSaveCodeAsFile,
+                        onToast = onToast
                     )
                 }
             }
@@ -1135,7 +1151,7 @@ private fun LiveStatusStrip(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Default.Terminal, null, tint = MonoColors.PureWhite, modifier = Modifier.size(14.dp))
                 Spacer(Modifier.width(4.dp))
-                Text(if (termuxReady) "الترسانة • Termux ✓" else "الترسانة وTermux", color = MonoColors.PureWhite, fontSize = 11.sp)
+                Text(if (termuxReady) "الترسانة والذاكرة والمجدول ✓" else "الترسانة والذاكرة والمجدول", color = MonoColors.PureWhite, fontSize = 11.sp)
             }
         }
 
@@ -1201,7 +1217,7 @@ private fun EmptyGlassWelcome(
         Spacer(Modifier.height(6.dp))
         Text(
             text = bot?.description?.ifBlank { null }
-                ?: "ترسانة متكاملة: جسر Termux الكامل، Git، Python 3، esbuild، TypeScript ES2022/DOM، FFmpeg/OCR، بناء APK، أتمتة Chromium، والتحكم بالهاتف.",
+                ?: "ترسانة متكاملة: عرض كل التطبيقات، معالجة أي ملف/ZIP ضخم، رسومات وجداول وأشكال هندسية وMermaid وSVG، خزنة ذاكرة بالصور والملفات، ومجدول رسائل تلقائي.",
             color = MonoColors.WhiteSecondary,
             fontSize = 13.sp
         )
@@ -1228,9 +1244,9 @@ private fun EmptyGlassWelcome(
         }
 
         val suggestions = listOf(
-            "افحص اتصال جسر Termux وجميع الأدوات المثبتة والمفقودة فيه" to false,
-            "اختبر Python 3 وTypeScript مع console.log وأعطني التقرير الفعلي" to false,
-            "صمم صفحة ويب تفاعلية واختبرها عبر browser_automate مع فحص Console/Network" to false,
+            "افحص جميع التطبيقات المثبتة على هاتفي واعرضها في جدول" to false,
+            "ارسم لي رسماً بيانياً ومثلثاً هندسياً ومخطط تدفق يوضح كيف تعمل" to false,
+            "جدول رسالة تلقائية كل 3 ساعات تعطيني تقريراً عن حالة البطارية والهاتف" to false,
             "انظر للشاشة الآن وأخبرني ماذا يظهر عليها" to true
         )
         suggestions.forEach { (prompt, withScreen) ->
@@ -1259,6 +1275,7 @@ private fun MessageGlassBubble(
     onPreviewHtml: (String, String) -> Unit,
     onViewFullCode: (String, String) -> Unit,
     onSaveCodeAsFile: (String, String) -> Unit,
+    onToast: (String) -> Unit,
     onSaveAttachment: (AttachmentItem) -> Unit,
     onOpenAttachment: (AttachmentItem) -> Unit,
     onShareAttachment: (AttachmentItem) -> Unit,
@@ -1288,7 +1305,7 @@ private fun MessageGlassBubble(
             ),
             brightVariant = isUser,
             padding = 12.dp,
-            modifier = Modifier.widthIn(max = 345.dp)
+            modifier = Modifier.widthIn(max = 350.dp)
         ) {
             Column {
                 if (!isUser && !message.thoughtsText.isNullOrBlank()) {
@@ -1380,6 +1397,7 @@ private fun MessageGlassBubble(
                                         }
                                     }
                                     Row(modifier = Modifier.padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        Text("تكبير بأصبعين", color = Color(0xFF7CE8FF), fontSize = 11.sp, modifier = Modifier.clickable { onImageClick(att) })
                                         Text("حفظ الصورة", color = MonoColors.WhiteSecondary, fontSize = 11.sp, modifier = Modifier.clickable { onSaveAttachment(att) })
                                         Text("مشاركة", color = MonoColors.WhiteSecondary, fontSize = 11.sp, modifier = Modifier.clickable { onShareAttachment(att) })
                                     }
@@ -1467,7 +1485,8 @@ private fun MessageGlassBubble(
                         onCopyCode = onCopyCode,
                         onPreviewHtml = onPreviewHtml,
                         onViewFullCode = onViewFullCode,
-                        onSaveCodeAsFile = onSaveCodeAsFile
+                        onSaveCodeAsFile = onSaveCodeAsFile,
+                        onToast = onToast
                     )
                 }
 

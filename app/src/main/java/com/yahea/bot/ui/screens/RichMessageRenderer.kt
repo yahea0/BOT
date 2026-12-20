@@ -42,7 +42,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -75,10 +74,88 @@ import com.yahea.bot.ui.theme.MonoColors
 
 sealed class MessageSegment {
     data class TextSegment(val text: String) : MessageSegment()
+    data class TableSegment(
+        val headers: List<String>,
+        val alignments: List<TableAlign>,
+        val rows: List<List<String>>
+    ) : MessageSegment()
     data class CodeSegment(val language: String, val code: String) : MessageSegment()
+    data class ChartSegment(val jsonCode: String, val isComplete: Boolean) : MessageSegment()
+    data class GeometrySegment(val jsonCode: String, val isComplete: Boolean) : MessageSegment()
+    data class MermaidSegment(val code: String, val isComplete: Boolean) : MessageSegment()
+    data class SvgSegment(val svgCode: String, val isComplete: Boolean) : MessageSegment()
 }
 
 private val LuminousLinkColor = Color(0xFF7CE8FF)
+private val TABLE_SEP_REGEX = Regex("^\\|?\\s*:?-{2,}:?\\s*(\\|\\s*:?-{2,}:?\\s*)+\\|?\\s*$")
+
+private fun splitTableRow(line: String): List<String> {
+    val trimmed = line.trim().removePrefix("|").removeSuffix("|")
+    val cells = mutableListOf<String>()
+    val cur = StringBuilder()
+    var i = 0
+    while (i < trimmed.length) {
+        val ch = trimmed[i]
+        if (ch == '\\' && i + 1 < trimmed.length && trimmed[i + 1] == '|') {
+            cur.append('|')
+            i += 2
+        } else if (ch == '|') {
+            cells.add(cur.toString().trim())
+            cur.clear()
+            i++
+        } else {
+            cur.append(ch)
+            i++
+        }
+    }
+    cells.add(cur.toString().trim())
+    return cells
+}
+
+private fun parseTextAndTables(plainText: String, out: MutableList<MessageSegment>) {
+    val lines = plainText.split("\n")
+    val textBuf = StringBuilder()
+    var i = 0
+
+    fun flushPlain() {
+        val t = textBuf.toString().trim()
+        textBuf.clear()
+        if (t.isNotEmpty()) out.add(MessageSegment.TextSegment(t))
+    }
+
+    while (i < lines.size) {
+        val line = lines[i]
+        val next = lines.getOrNull(i + 1)
+        val looksLikeHeader = line.contains('|') && next != null && TABLE_SEP_REGEX.matches(next.trim())
+        if (looksLikeHeader) {
+            val headers = splitTableRow(line)
+            val sepCells = splitTableRow(next!!)
+            if (headers.size >= 2) {
+                flushPlain()
+                val alignments = sepCells.map { s ->
+                    val tr = s.trim()
+                    when {
+                        tr.startsWith(':') && tr.endsWith(':') -> TableAlign.CENTER
+                        tr.endsWith(':') -> TableAlign.END
+                        else -> TableAlign.START
+                    }
+                }
+                val rows = mutableListOf<List<String>>()
+                i += 2
+                while (i < lines.size && lines[i].contains('|') && lines[i].trim().isNotEmpty()) {
+                    rows.add(splitTableRow(lines[i]))
+                    i++
+                }
+                out.add(MessageSegment.TableSegment(headers, alignments, rows))
+                continue
+            }
+        }
+        if (textBuf.isNotEmpty()) textBuf.append('\n')
+        textBuf.append(line)
+        i++
+    }
+    flushPlain()
+}
 
 fun parseMessageIntoSegments(raw: String): List<MessageSegment> {
     if (raw.isBlank()) return emptyList()
@@ -90,23 +167,52 @@ fun parseMessageIntoSegments(raw: String): List<MessageSegment> {
     var inCode = false
     var codeLang = ""
 
+    fun emitFenced(lang: String, body: String, complete: Boolean) {
+        val cleanLang = lang.lowercase().trim()
+        val trimmedBody = body.trimEnd()
+        when {
+            cleanLang == "chart" -> segments.add(MessageSegment.ChartSegment(trimmedBody, complete))
+            cleanLang == "geometry" || cleanLang == "shapes" || cleanLang == "diagram" -> {
+                segments.add(MessageSegment.GeometrySegment(trimmedBody, complete))
+            }
+            cleanLang == "mermaid" -> segments.add(MessageSegment.MermaidSegment(trimmedBody, complete))
+            cleanLang == "svg" -> segments.add(MessageSegment.SvgSegment(trimmedBody, complete))
+            else -> segments.add(
+                MessageSegment.CodeSegment(
+                    language = cleanLang.ifEmpty { detectLanguageHeuristic(trimmedBody) },
+                    code = trimmedBody
+                )
+            )
+        }
+    }
+
     fun flushText() {
         val txt = textBuf.toString().trim()
         textBuf.clear()
         if (txt.isEmpty()) return
 
-        val htmlMatch = Regex("(<!DOCTYPE\\s+html[\\s\\S]*?</html>|<html[\\s\\S]*?</html>)", RegexOption.IGNORE_CASE)
-            .find(txt)
+        // كشف HTML الخام أو SVG الخام خارج كتل ```
+        val htmlMatch = Regex("(<!DOCTYPE\\s+html[\\s\\S]*?</html>|<html[\\s\\S]*?</html>)", RegexOption.IGNORE_CASE).find(txt)
         if (htmlMatch != null) {
             val before = txt.substring(0, htmlMatch.range.first).trim()
-            val htmlCode = htmlMatch.value.trim()
             val after = txt.substring(htmlMatch.range.last + 1).trim()
-            if (before.isNotEmpty()) segments.add(MessageSegment.TextSegment(before))
-            segments.add(MessageSegment.CodeSegment("html", htmlCode))
-            if (after.isNotEmpty()) segments.add(MessageSegment.TextSegment(after))
-        } else {
-            segments.add(MessageSegment.TextSegment(txt))
+            if (before.isNotEmpty()) parseTextAndTables(before, segments)
+            segments.add(MessageSegment.CodeSegment("html", htmlMatch.value.trim()))
+            if (after.isNotEmpty()) parseTextAndTables(after, segments)
+            return
         }
+
+        val svgMatch = Regex("<svg\\b[\\s\\S]*?</svg>", RegexOption.IGNORE_CASE).find(txt)
+        if (svgMatch != null) {
+            val before = txt.substring(0, svgMatch.range.first).trim()
+            val after = txt.substring(svgMatch.range.last + 1).trim()
+            if (before.isNotEmpty()) parseTextAndTables(before, segments)
+            segments.add(MessageSegment.SvgSegment(svgMatch.value.trim(), true))
+            if (after.isNotEmpty()) parseTextAndTables(after, segments)
+            return
+        }
+
+        parseTextAndTables(txt, segments)
     }
 
     for (line in lines) {
@@ -123,12 +229,7 @@ fun parseMessageIntoSegments(raw: String): List<MessageSegment> {
             }
         } else {
             if (trimmed == "```") {
-                segments.add(
-                    MessageSegment.CodeSegment(
-                        language = codeLang.ifEmpty { detectLanguageHeuristic(codeBuf.toString()) },
-                        code = codeBuf.toString().trimEnd()
-                    )
-                )
+                emitFenced(codeLang, codeBuf.toString(), complete = true)
                 codeBuf.clear()
                 codeLang = ""
                 inCode = false
@@ -140,12 +241,7 @@ fun parseMessageIntoSegments(raw: String): List<MessageSegment> {
     }
 
     if (inCode && codeBuf.isNotEmpty()) {
-        segments.add(
-            MessageSegment.CodeSegment(
-                language = codeLang.ifEmpty { detectLanguageHeuristic(codeBuf.toString()) },
-                code = codeBuf.toString().trimEnd()
-            )
-        )
+        emitFenced(codeLang, codeBuf.toString(), complete = false)
     }
     flushText()
     return segments
@@ -155,6 +251,7 @@ private fun detectLanguageHeuristic(code: String): String {
     val l = code.trimStart().lowercase()
     return when {
         l.startsWith("<!doctype html") || l.startsWith("<html") -> "html"
+        l.startsWith("<svg") -> "svg"
         l.contains("function ") || l.contains("const ") || l.contains("let ") -> "js"
         l.contains("def ") && l.contains(":") -> "python"
         l.contains("fun ") || l.contains("val ") -> "kotlin"
@@ -170,10 +267,6 @@ private fun isHtmlCode(language: String, code: String): Boolean {
     return trimmed.startsWith("<!doctype html") || trimmed.startsWith("<html")
 }
 
-/**
- * عزل العبارات والكلمات الإنجليزية والأرقام والوحدات بعلامات Unicode Bidi LRI/PDI (\u2066...\u2069)
- * لضمان بقاء الترتيب الإنجليزي سليماً 100% وسط السياق العربي
- */
 private fun isolateEnglishInMixedArabic(input: String, hasArabic: Boolean): String {
     if (!hasArabic || input.isEmpty()) return input
     val englishIslandRegex = Regex(
@@ -191,7 +284,8 @@ fun RichMessageContent(
     onCopyCode: (String) -> Unit,
     onPreviewHtml: (htmlCode: String, title: String) -> Unit,
     onViewFullCode: (title: String, code: String) -> Unit,
-    onSaveCodeAsFile: (language: String, code: String) -> Unit = { _, _ -> }
+    onSaveCodeAsFile: (language: String, code: String) -> Unit = { _, _ -> },
+    onToast: (String) -> Unit = {}
 ) {
     val segments = remember(rawText) { parseMessageIntoSegments(rawText) }
 
@@ -199,9 +293,52 @@ fun RichMessageContent(
         segments.forEach { seg ->
             when (seg) {
                 is MessageSegment.TextSegment -> {
-                    RichTextWithGlowingLinks(
-                        text = seg.text,
-                        onOpenUrl = onOpenUrl
+                    RichTextWithGlowingLinks(text = seg.text, onOpenUrl = onOpenUrl)
+                }
+                is MessageSegment.TableSegment -> {
+                    MarkdownTableCard(
+                        headers = seg.headers,
+                        alignments = seg.alignments,
+                        rows = seg.rows,
+                        onCopyCsv = onCopyCode,
+                        onToast = onToast
+                    )
+                }
+                is MessageSegment.ChartSegment -> {
+                    ChartBlockCard(
+                        jsonCode = seg.jsonCode,
+                        isComplete = seg.isComplete,
+                        onCopy = { onCopyCode(seg.jsonCode) },
+                        onViewCode = { onViewFullCode("بيانات الرسم البياني (JSON)", seg.jsonCode) },
+                        onToast = onToast
+                    )
+                }
+                is MessageSegment.GeometrySegment -> {
+                    GeometryBlockCard(
+                        jsonCode = seg.jsonCode,
+                        isComplete = seg.isComplete,
+                        onCopy = { onCopyCode(seg.jsonCode) },
+                        onViewCode = { onViewFullCode("بيانات الرسم الهندسي (JSON)", seg.jsonCode) },
+                        onToast = onToast
+                    )
+                }
+                is MessageSegment.MermaidSegment -> {
+                    MermaidBlockCard(
+                        mermaidCode = seg.code,
+                        isComplete = seg.isComplete,
+                        onCopy = { onCopyCode(seg.code) },
+                        onViewCode = { onViewFullCode("مصدر مخطط Mermaid", seg.code) },
+                        onToast = onToast
+                    )
+                }
+                is MessageSegment.SvgSegment -> {
+                    SvgBlockCard(
+                        svgCode = seg.svgCode,
+                        isComplete = seg.isComplete,
+                        onCopy = { onCopyCode(seg.svgCode) },
+                        onViewCode = { onViewFullCode("كود SVG", seg.svgCode) },
+                        onSaveSvgFile = { onSaveCodeAsFile("svg", seg.svgCode) },
+                        onToast = onToast
                     )
                 }
                 is MessageSegment.CodeSegment -> {
@@ -550,9 +687,6 @@ fun HtmlPreviewDialog(
     }
 }
 
-/**
- * عارض الكود الكامل عالي الأداء باستخدام LazyColumn لمجموعات الأسطر حتى يعرض 10,000+ سطر بسلاسة 60fps
- */
 @Composable
 fun FullCodeDialog(
     title: String,
