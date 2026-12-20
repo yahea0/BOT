@@ -29,12 +29,14 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.net.URLEncoder
+import java.util.Collections
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 
@@ -426,9 +428,405 @@ class GoogleWebViewSearcher(
         }
 
     /**
-     * يختبر صفحات HTML/CSS/JS من مساحة العمل داخل WebView مخفي، يجمع أخطاء Console والاستثناءات،
-     * وينفذ نص اختبار اختياري ثم يلتقط لقطة شاشة فعلية للمراجعة البصرية
+     * أتمتة متصفح حقيقية (Headless Chromium Automation):
+     * تدعم تسلسل أوامر (goto, wait, wait_for, click, type, select, scroll, eval, screenshot)
+     * مع التقاط مستمر لطلبات Network (fetch/XHR/resources) وأخطاء Console وUncaught Exceptions!
      */
+    @SuppressLint("SetJavaScriptEnabled")
+    suspend fun automateBrowserWebView(
+        urlOrRelativePath: String,
+        actionsJsonArray: JsonArray?,
+        workspaceRoot: File,
+        viewportWidth: Int = 720,
+        viewportHeight: Int = 1280,
+        captureScreenshot: Boolean = true,
+        timeoutSeconds: Int = 45
+    ): Triple<Boolean, String, List<Pair<String, String>>> = withContext(Dispatchers.Main) {
+        val w = viewportWidth.coerceIn(360, 1080)
+        val h = viewportHeight.coerceIn(480, 1920)
+        val baseCanonical = workspaceRoot.canonicalFile
+        val startUrl = when {
+            urlOrRelativePath.startsWith("http://") || urlOrRelativePath.startsWith("https://") -> urlOrRelativePath.trim()
+            else -> "https://workspace.monolith.local/${urlOrRelativePath.trimStart('/')}"
+        }
+
+        val outcome = withTimeoutOrNull(timeoutSeconds.coerceIn(10, 120) * 1000L) {
+            suspendCancellableCoroutine<Triple<Boolean, String, List<Pair<String, String>>>> { cont ->
+                val resumed = AtomicBoolean(false)
+                val consoleLogs = Collections.synchronizedList(mutableListOf<String>())
+                val resourceLog = Collections.synchronizedList(mutableListOf<String>())
+                val screenshots = mutableListOf<Pair<String, String>>()
+                var errorCount = 0
+                var webView: WebView? = null
+                var automationStarted = false
+
+                fun complete(res: Triple<Boolean, String, List<Pair<String, String>>>) {
+                    if (resumed.compareAndSet(false, true)) {
+                        try {
+                            webView?.stopLoading()
+                            webView?.destroy()
+                        } catch (_: Exception) {
+                        }
+                        if (cont.isActive) cont.resume(res)
+                    }
+                }
+
+                val hooksJs = """
+                    (function() {
+                        if (window.__mlHooksInstalled) return;
+                        window.__mlHooksInstalled = true;
+                        window.__mlUncaught = window.__mlUncaught || [];
+                        window.__mlNetLogs = window.__mlNetLogs || [];
+                        window.addEventListener('error', function(e) {
+                            window.__mlUncaught.push('Uncaught: ' + (e.message || e.type) + (e.lineno ? ' @L' + e.lineno : ''));
+                        });
+                        window.addEventListener('unhandledrejection', function(e) {
+                            window.__mlUncaught.push('PromiseRejection: ' + String(e.reason));
+                        });
+                        if (window.fetch) {
+                            const _f = window.fetch;
+                            window.fetch = async function(input, init) {
+                                const url = (typeof input === 'string') ? input : (input && input.url ? input.url : String(input));
+                                const method = (init && init.method) ? init.method.toUpperCase() : 'GET';
+                                const t0 = Date.now();
+                                try {
+                                    const r = await _f.apply(this, arguments);
+                                    if (window.__mlNetLogs.length < 60) {
+                                        window.__mlNetLogs.push(method + ' ' + url.substring(0, 140) + ' -> HTTP ' + r.status + ' (' + (Date.now() - t0) + 'ms)');
+                                    }
+                                    return r;
+                                } catch (err) {
+                                    if (window.__mlNetLogs.length < 60) {
+                                        window.__mlNetLogs.push(method + ' ' + url.substring(0, 140) + ' -> FAIL: ' + String(err));
+                                    }
+                                    throw err;
+                                }
+                            };
+                        }
+                        if (window.XMLHttpRequest) {
+                            const _open = XMLHttpRequest.prototype.open;
+                            const _send = XMLHttpRequest.prototype.send;
+                            XMLHttpRequest.prototype.open = function(m, u) {
+                                this.__mlM = m; this.__mlU = String(u || '').substring(0, 140);
+                                return _open.apply(this, arguments);
+                            };
+                            XMLHttpRequest.prototype.send = function() {
+                                const self = this;
+                                self.addEventListener('loadend', function() {
+                                    if (window.__mlNetLogs.length < 60) {
+                                        window.__mlNetLogs.push((self.__mlM || 'XHR') + ' ' + (self.__mlU || '') + ' -> HTTP ' + self.status);
+                                    }
+                                });
+                                return _send.apply(this, arguments);
+                            };
+                        }
+                    })();
+                """.trimIndent()
+
+                val actionsRunnerJs = """
+                    window.__mlRunAction = async function(act) {
+                      const t = String(act.type || '').toLowerCase();
+                      const sel = act.selector || '';
+                      function findByText(txt) {
+                        const q = String(txt || '').toLowerCase();
+                        const all = document.querySelectorAll('button, a, [role="button"], input[type="submit"], label, li, span, div');
+                        for (const el of all) {
+                          const s = (el.innerText || el.value || el.getAttribute('aria-label') || '').trim().toLowerCase();
+                          if (s && s === q && el.offsetParent !== null) return el;
+                        }
+                        for (const el of all) {
+                          const s = (el.innerText || el.value || el.getAttribute('aria-label') || '').trim().toLowerCase();
+                          if (s && s.indexOf(q) !== -1 && el.offsetParent !== null) return el;
+                        }
+                        return null;
+                      }
+                      function getEl() {
+                        if (sel) {
+                          const e = document.querySelector(sel);
+                          if (e) return e;
+                        }
+                        if (act.text) return findByText(act.text);
+                        return null;
+                      }
+                      try {
+                        if (t === 'wait') {
+                          const ms = Math.min(Math.max(Number(act.ms || 800), 50), 8000);
+                          await new Promise(r => setTimeout(r, ms));
+                          return 'waited ' + ms + 'ms';
+                        }
+                        if (t === 'wait_for') {
+                          const timeout = Math.min(Math.max(Number(act.timeout_ms || 5000), 300), 10000);
+                          const start = Date.now();
+                          while (Date.now() - start < timeout) {
+                            if (getEl()) return 'found ' + (sel || act.text);
+                            await new Promise(r => setTimeout(r, 150));
+                          }
+                          return 'ERR: timeout waiting for ' + (sel || act.text);
+                        }
+                        if (t === 'click') {
+                          const el = getEl();
+                          if (!el) return 'ERR: element not found for click (' + (sel || act.text) + ')';
+                          el.scrollIntoView({ block: 'center', behavior: 'instant' });
+                          el.click();
+                          return 'clicked ' + (sel || act.text);
+                        }
+                        if (t === 'type') {
+                          const el = getEl();
+                          if (!el) return 'ERR: element not found for type (' + sel + ')';
+                          el.focus();
+                          const val = String(act.text !== undefined ? act.text : (act.value || ''));
+                          const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+                          const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+                          if (desc && desc.set) desc.set.call(el, val); else el.value = val;
+                          el.dispatchEvent(new Event('input', { bubbles: true }));
+                          el.dispatchEvent(new Event('change', { bubbles: true }));
+                          if (act.submit) {
+                            el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }));
+                            if (el.form) el.form.submit();
+                          }
+                          return 'typed into ' + sel;
+                        }
+                        if (t === 'select') {
+                          const el = getEl();
+                          if (!el) return 'ERR: select not found (' + sel + ')';
+                          el.value = String(act.value || '');
+                          el.dispatchEvent(new Event('change', { bubbles: true }));
+                          return 'selected ' + act.value + ' in ' + sel;
+                        }
+                        if (t === 'scroll') {
+                          if (sel) {
+                            const el = document.querySelector(sel);
+                            if (el) el.scrollIntoView({ behavior: 'instant', block: 'center' });
+                          } else {
+                            window.scrollBy(Number(act.x || 0), Number(act.y || 500));
+                          }
+                          return 'scrolled';
+                        }
+                        if (t === 'eval') {
+                          const fn = new Function(String(act.script || 'return document.title;'));
+                          const out = await fn();
+                          return 'eval: ' + (typeof out === 'object' ? JSON.stringify(out) : String(out));
+                        }
+                        return 'noop (' + t + ')';
+                      } catch (e) {
+                        return 'ERR: ' + String(e);
+                      }
+                    };
+                """.trimIndent()
+
+                val actionList = actionsJsonArray?.mapNotNull { runCatching { it.jsonObject }.getOrNull() }.orEmpty()
+
+                fun takeShot(view: WebView): String? {
+                    return runCatching {
+                        val wSpec = View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY)
+                        val hSpec = View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY)
+                        view.measure(wSpec, hSpec)
+                        view.layout(0, 0, w, h)
+                        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                        view.draw(Canvas(bmp))
+                        val scaleMax = 680
+                        val ratio = scaleMax.toFloat() / maxOf(w, h).toFloat()
+                        val scaled = if (ratio < 1f) {
+                            Bitmap.createScaledBitmap(bmp, (w * ratio).toInt().coerceAtLeast(1), (h * ratio).toInt().coerceAtLeast(1), true)
+                        } else bmp
+                        val out = ByteArrayOutputStream()
+                        scaled.compress(Bitmap.CompressFormat.WEBP_LOSSY, 68, out)
+                        if (scaled !== bmp) bmp.recycle()
+                        bmp.recycle()
+                        Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+                    }.getOrNull()
+                }
+
+                try {
+                    val stepLog = mutableListOf<String>()
+
+                    webView = WebView(context.applicationContext).apply {
+                        setLayerType(View.LAYER_TYPE_SOFTWARE, null)
+                        setWillNotDraw(false)
+                        settings.javaScriptEnabled = true
+                        settings.domStorageEnabled = true
+                        settings.useWideViewPort = true
+                        settings.loadWithOverviewMode = true
+                        settings.allowFileAccess = false
+                        settings.userAgentString =
+                            "Mozilla/5.0 (Linux; Android 13; RMX3363) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+
+                        val wSpec = View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY)
+                        val hSpec = View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY)
+                        measure(wSpec, hSpec)
+                        layout(0, 0, w, h)
+
+                        addJavascriptInterface(object {
+                            @JavascriptInterface
+                            fun onActionDone(stepIdx: Int, resultStr: String) {
+                                mainHandler.post {
+                                    if (resumed.get()) return@post
+                                    stepLog.add("${stepIdx + 1}. $resultStr")
+                                    runNextStep(stepIdx + 1)
+                                }
+                            }
+
+                            private fun finishReport() {
+                                val view = webView ?: return
+                                val summaryJs = """
+                                    (function() {
+                                        return JSON.stringify({
+                                            title: document.title || "",
+                                            url: location.href || "",
+                                            uncaught: window.__mlUncaught || [],
+                                            netLogs: window.__mlNetLogs || [],
+                                            textPreview: document.body ? (document.body.innerText || "").replace(/\s+/g, " ").trim().substring(0, 1400) : ""
+                                        });
+                                    })();
+                                """.trimIndent()
+                                view.evaluateJavascript(summaryJs) { raw ->
+                                    if (resumed.get()) return@evaluateJavascript
+                                    if (captureScreenshot && screenshots.isEmpty()) {
+                                        takeShot(view)?.let { screenshots.add("image/webp" to it) }
+                                    }
+                                    val obj = runCatching { json.parseToJsonElement(unwrapJsString(raw)).jsonObject }.getOrNull()
+                                    val uncaught = obj?.get("uncaught")?.jsonArray?.map { it.jsonPrimitive.content }.orEmpty()
+                                    val netLogs = obj?.get("netLogs")?.jsonArray?.map { it.jsonPrimitive.content }.orEmpty()
+                                    errorCount += uncaught.size
+
+                                    val report = buildString {
+                                        append("=== تقرير أتمتة المتصفح WebView (${w}x${h}) ===\n")
+                                        append("العنوان: ${obj?.get("title")?.jsonPrimitive?.content.orEmpty()}\n")
+                                        append("الرابط الحالي: ${obj?.get("url")?.jsonPrimitive?.content.orEmpty()}\n")
+                                        append("أخطاء Console/JS: $errorCount\n")
+                                        if (stepLog.isNotEmpty()) {
+                                            append("\n[خطوات التفاعل (${stepLog.size})]:\n${stepLog.joinToString("\n")}\n")
+                                        }
+                                        if (uncaught.isNotEmpty()) {
+                                            append("\n[استثناءات غير معالجة]:\n${uncaught.joinToString("\n")}\n")
+                                        }
+                                        if (consoleLogs.isNotEmpty()) {
+                                            append("\n[سجل Console (${consoleLogs.size})]:\n${consoleLogs.take(35).joinToString("\n")}\n")
+                                        }
+                                        if (netLogs.isNotEmpty()) {
+                                            append("\n[طلبات Fetch/XHR]:\n${netLogs.take(30).joinToString("\n")}\n")
+                                        }
+                                        if (resourceLog.isNotEmpty()) {
+                                            append("\n[أحدث الموارد المحمّلة (${resourceLog.size})]:\n${resourceLog.takeLast(18).joinToString("\n")}\n")
+                                        }
+                                        val prev = obj?.get("textPreview")?.jsonPrimitive?.content.orEmpty()
+                                        if (prev.isNotBlank()) {
+                                            append("\n[معاينة الصفحة]:\n$prev\n")
+                                        }
+                                        if (screenshots.isNotEmpty()) {
+                                            append("\n(مرفق ${screenshots.size} لقطة شاشة بصرية للمراجعة.)")
+                                        }
+                                    }.trim()
+                                    complete(Triple(errorCount == 0, report, screenshots))
+                                }
+                            }
+
+                            private fun runNextStep(idx: Int) {
+                                val view = webView ?: return
+                                if (idx >= actionList.size) {
+                                    mainHandler.postDelayed({ finishReport() }, 400L)
+                                    return
+                                }
+                                val act = actionList[idx]
+                                val type = act["type"]?.jsonPrimitive?.content?.lowercase().orEmpty()
+                                if (type == "screenshot") {
+                                    if (screenshots.size < 3) {
+                                        takeShot(view)?.let { screenshots.add("image/webp" to it) }
+                                    }
+                                    stepLog.add("${idx + 1}. screenshot captured (${screenshots.size})")
+                                    runNextStep(idx + 1)
+                                    return
+                                }
+                                if (type == "goto") {
+                                    val dest = act["url"]?.jsonPrimitive?.content.orEmpty()
+                                    val fullDest = if (dest.startsWith("http")) dest else "https://workspace.monolith.local/${dest.trimStart('/')}"
+                                    stepLog.add("${idx + 1}. goto $fullDest")
+                                    view.loadUrl(fullDest)
+                                    mainHandler.postDelayed({ runNextStep(idx + 1) }, 1600L)
+                                    return
+                                }
+                                val actJsonStr = JSONObject.quote(act.toString())
+                                val callJs = """
+                                    $hooksJs
+                                    $actionsRunnerJs
+                                    (async function() {
+                                      const res = await window.__mlRunAction(JSON.parse($actJsonStr));
+                                      __MlAutoBridge.onActionDone($idx, String(res));
+                                    })();
+                                """.trimIndent()
+                                view.evaluateJavascript(callJs, null)
+                            }
+
+                            fun startSequence() {
+                                mainHandler.postDelayed({ runNextStep(0) }, 650L)
+                            }
+                        }.also { bridge ->
+                            addJavascriptInterface(bridge, "__MlAutoBridge")
+                            webViewClient = object : WebViewClient() {
+                                override fun shouldInterceptRequest(
+                                    view: WebView?,
+                                    request: WebResourceRequest?
+                                ): WebResourceResponse? {
+                                    val u = request?.url ?: return null
+                                    if (u.scheme != "data" && resourceLog.size < 80) {
+                                        resourceLog.add("${request.method} ${u.toString().take(120)}")
+                                    }
+                                    if (u.host != "workspace.monolith.local") return null
+                                    val rel = u.path?.trimStart('/').orEmpty()
+                                    val target = File(workspaceRoot, rel).canonicalFile
+                                    if (!target.path.startsWith(baseCanonical.path) || !target.isFile) {
+                                        return WebResourceResponse("text/plain", "UTF-8", 404, "Not Found", emptyMap(), ByteArrayInputStream(ByteArray(0)))
+                                    }
+                                    return WebResourceResponse(guessWebMime(target.extension), "UTF-8", FileInputStream(target))
+                                }
+
+                                override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                                    view?.evaluateJavascript(hooksJs, null)
+                                }
+
+                                override fun onPageFinished(view: WebView?, url: String?) {
+                                    if (view == null || resumed.get()) return
+                                    view.evaluateJavascript(hooksJs, null)
+                                    if (!automationStarted) {
+                                        automationStarted = true
+                                        bridge.startSequence()
+                                    }
+                                }
+                            }
+                        }, "__MlAutoBridge")
+
+                        webChromeClient = object : WebChromeClient() {
+                            override fun onConsoleMessage(msg: ConsoleMessage?): Boolean {
+                                if (msg != null) {
+                                    val lvl = msg.messageLevel().name
+                                    if (msg.messageLevel() == ConsoleMessage.MessageLevel.ERROR) errorCount++
+                                    if (consoleLogs.size < 80) {
+                                        consoleLogs.add("[$lvl L${msg.lineNumber()}] ${msg.message()}")
+                                    }
+                                }
+                                return true
+                            }
+                        }
+
+                        loadUrl(startUrl)
+                    }
+
+                    cont.invokeOnCancellation {
+                        try {
+                            webView?.stopLoading()
+                            webView?.destroy()
+                        } catch (_: Exception) {
+                        }
+                    }
+                } catch (e: Exception) {
+                    complete(Triple(false, "فشل تشغيل أتمتة المتصفح: ${e.message}", emptyList()))
+                }
+            }
+        }
+
+        outcome ?: Triple(false, "انتهت مهلة أتمتة المتصفح (${timeoutSeconds}ث).", emptyList())
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     suspend fun renderAndTestHtmlInWebView(
         htmlContent: String?,
@@ -510,8 +908,7 @@ class GoogleWebViewSearcher(
                                 if (!target.path.startsWith(baseCanonical.path) || !target.isFile) {
                                     return WebResourceResponse("text/plain", "UTF-8", 404, "Not Found", emptyMap(), ByteArrayInputStream(ByteArray(0)))
                                 }
-                                val mime = guessWebMime(target.extension)
-                                return WebResourceResponse(mime, "UTF-8", FileInputStream(target))
+                                return WebResourceResponse(guessWebMime(target.extension), "UTF-8", FileInputStream(target))
                             }
 
                             override fun onPageFinished(view: WebView?, url: String?) {
@@ -614,8 +1011,7 @@ class GoogleWebViewSearcher(
                         }
 
                         if (!relativeFilePath.isNullOrBlank()) {
-                            val cleanRel = relativeFilePath.trimStart('/')
-                            loadUrl("https://workspace.monolith.local/$cleanRel")
+                            loadUrl("https://workspace.monolith.local/${relativeFilePath.trimStart('/')}")
                         } else {
                             loadDataWithBaseURL(
                                 "https://workspace.monolith.local/",
@@ -658,9 +1054,6 @@ class GoogleWebViewSearcher(
         }
     }
 
-    /**
-     * تنفيذ JavaScript مع دعم async/await والوصول المباشر لملفات مساحة العمل عبر MonolithFS
-     */
     @SuppressLint("SetJavaScriptEnabled")
     suspend fun executeJavaScript(code: String, workspaceRoot: File? = null): Result<String> =
         withContext(Dispatchers.Main) {
@@ -672,10 +1065,7 @@ class GoogleWebViewSearcher(
 
                     fun finish(res: Result<String>) {
                         if (resumed.compareAndSet(false, true)) {
-                            try {
-                                webView?.destroy()
-                            } catch (_: Exception) {
-                            }
+                            try { webView?.destroy() } catch (_: Exception) {}
                             if (cont.isActive) cont.resume(res)
                         }
                     }
@@ -686,10 +1076,7 @@ class GoogleWebViewSearcher(
                             settings.domStorageEnabled = true
 
                             if (workspaceRoot != null) {
-                                addJavascriptInterface(
-                                    WorkspaceJsFsBridge(workspaceRoot),
-                                    "MonolithFS"
-                                )
+                                addJavascriptInterface(WorkspaceJsFsBridge(workspaceRoot), "MonolithFS")
                             }
 
                             addJavascriptInterface(object {
@@ -749,10 +1136,7 @@ class GoogleWebViewSearcher(
                         }
 
                         cont.invokeOnCancellation {
-                            try {
-                                webView?.destroy()
-                            } catch (_: Exception) {
-                            }
+                            try { webView?.destroy() } catch (_: Exception) {}
                         }
                     } catch (e: Exception) {
                         finish(Result.failure(e))
@@ -783,7 +1167,8 @@ class GoogleWebViewSearcher(
         }
 
     /**
-     * فاحص ومترجم TypeScript الحقيقي (tsc) لمشاريع workspace أو المقاطع البرمجية
+     * فاحص ومترجم TypeScript الحقيقي (tsc 5.6.3) مع تمرير lib.dom.d.ts وlib.es2022*.d.ts كاملة
+     * بالإضافة لتعريفات Node.js الأساسية (fixes TS2584 Cannot find name 'console')!
      */
     @SuppressLint("SetJavaScriptEnabled")
     suspend fun runTypeScriptCheck(
@@ -795,7 +1180,7 @@ class GoogleWebViewSearcher(
         val baseCanonical = workspaceRoot.canonicalFile
         val tsFilesMap = linkedMapOf<String, String>()
         baseCanonical.walkTopDown().onEnter { d ->
-            d.name != ".monolith_vcs" && d.name != "node_modules"
+            d.name != ".monolith_vcs" && d.name != "node_modules" && d.name != ".monolith_logs"
         }.forEach { f ->
             if (f.isFile && (f.extension in setOf("ts", "tsx", "d.ts", "json")) && f.length() < 512_000) {
                 tsFilesMap[f.relativeTo(baseCanonical).path] = f.readText()
@@ -808,43 +1193,47 @@ class GoogleWebViewSearcher(
             tsFilesMap[targetVirtualPath] = entryFileOrCode
         }
 
-        // تحميل ملفات تعريف المكتبة القياسية إن وُجدت محلياً في tools/runtime/ts_libs
         val tsLibsDir = File(cachedTsFile.parentFile, "ts_libs")
+        val loadedLibNames = mutableListOf<String>()
         if (tsLibsDir.isDirectory) {
             tsLibsDir.listFiles()?.forEach { libFile ->
                 if (libFile.isFile && libFile.name.endsWith(".d.ts") && !tsFilesMap.containsKey(libFile.name)) {
                     tsFilesMap[libFile.name] = libFile.readText()
+                    loadedLibNames.add(libFile.name)
                 }
             }
         }
-        val hasRealLib = tsFilesMap.keys.any { it.startsWith("lib.") && it.endsWith(".d.ts") }
-        if (!hasRealLib) {
-            // تعريفات قياسية مدمجة لمنع أخطاء TS2318/TS6053 (Cannot find global type / lib.d.ts not found)
-            tsFilesMap["lib.d.ts"] = """
+
+        val hasDomLib = loadedLibNames.any { it.equals("lib.dom.d.ts", ignoreCase = true) }
+        val hasEs2022Lib = loadedLibNames.any { it.contains("es2022", ignoreCase = true) }
+
+        if (!hasDomLib || !hasEs2022Lib) {
+            // تعريفات شاملة مدمجة للـ DOM وES2022 عند عدم اكتمال مكتبات lib على القرص
+            tsFilesMap["__monolith_fallback_globals.d.ts"] = """
                 interface Boolean {}
                 interface Function { (...args: any[]): any; call(...args: any[]): any; apply(thisArg: any, args?: any): any; bind(thisArg: any, ...args: any[]): any; }
                 interface IArguments { [index: number]: any; length: number; }
                 interface Number { toFixed(d?: number): string; toString(r?: number): string; }
                 interface Object { toString(): string; valueOf(): Object; hasOwnProperty(v: string | number | symbol): boolean; }
                 interface RegExp { test(s: string): boolean; exec(s: string): any; }
-                interface String { length: number; charAt(i: number): string; slice(s?: number, e?: number): string; split(sep: any): string[]; trim(): string; toLowerCase(): string; toUpperCase(): string; includes(s: string): boolean; replace(a: any, b: any): string; startsWith(s: string): boolean; endsWith(s: string): boolean; match(r: any): any; }
-                interface Array<T> { length: number; [n: number]: T; push(...items: T[]): number; pop(): T | undefined; shift(): T | undefined; unshift(...items: T[]): number; map<U>(cb: (v: T, i: number, a: T[]) => U): U[]; filter(cb: (v: T, i: number, a: T[]) => any): T[]; forEach(cb: (v: T, i: number, a: T[]) => void): void; find(cb: (v: T, i: number, a: T[]) => any): T | undefined; some(cb: (v: T, i: number, a: T[]) => any): boolean; every(cb: (v: T, i: number, a: T[]) => any): boolean; reduce<U>(cb: (acc: U, v: T, i: number) => U, init: U): U; join(sep?: string): string; slice(s?: number, e?: number): T[]; includes(v: T): boolean; indexOf(v: T): number; sort(cmp?: (a: T, b: T) => number): this; concat(...items: any[]): T[]; }
+                interface String { length: number; charAt(i: number): string; slice(s?: number, e?: number): string; split(sep: any): string[]; trim(): string; toLowerCase(): string; toUpperCase(): string; includes(s: string): boolean; replace(a: any, b: any): string; replaceAll?(a: any, b: any): string; startsWith(s: string): boolean; endsWith(s: string): boolean; match(r: any): any; padStart(len: number, fill?: string): string; padEnd(len: number, fill?: string): string; }
+                interface Array<T> { length: number; [n: number]: T; push(...items: T[]): number; pop(): T | undefined; shift(): T | undefined; unshift(...items: T[]): number; map<U>(cb: (v: T, i: number, a: T[]) => U): U[]; filter(cb: (v: T, i: number, a: T[]) => any): T[]; forEach(cb: (v: T, i: number, a: T[]) => void): void; find(cb: (v: T, i: number, a: T[]) => any): T | undefined; some(cb: (v: T, i: number, a: T[]) => any): boolean; every(cb: (v: T, i: number, a: T[]) => any): boolean; reduce<U>(cb: (acc: U, v: T, i: number) => U, init: U): U; join(sep?: string): string; slice(s?: number, e?: number): T[]; includes(v: T): boolean; indexOf(v: T): number; at(i: number): T | undefined; sort(cmp?: (a: T, b: T) => number): this; concat(...items: any[]): T[]; flat(d?: number): any[]; }
                 interface ReadonlyArray<T> { readonly length: number; readonly [n: number]: T; }
                 interface Promise<T> { then<R = T>(onf?: ((v: T) => R | PromiseLike<R>) | null, onr?: ((e: any) => any) | null): Promise<R>; catch<R = never>(onr?: ((e: any) => R | PromiseLike<R>) | null): Promise<T | R>; finally(onf?: (() => void) | null): Promise<T>; }
                 interface PromiseLike<T> { then<R = T>(onf?: ((v: T) => R | PromiseLike<R>) | null): PromiseLike<R>; }
-                interface PromiseConstructor { new <T>(exec: (resolve: (v: T | PromiseLike<T>) => void, reject: (r?: any) => void) => void): Promise<T>; resolve<T>(v: T | PromiseLike<T>): Promise<T>; resolve(): Promise<void>; reject<T = never>(r?: any): Promise<T>; all<T>(values: ReadonlyArray<T | PromiseLike<T>>): Promise<any[]>; }
+                interface PromiseConstructor { new <T>(exec: (resolve: (v: T | PromiseLike<T>) => void, reject: (r?: any) => void) => void): Promise<T>; resolve<T>(v: T | PromiseLike<T>): Promise<T>; resolve(): Promise<void>; reject<T = never>(r?: any): Promise<T>; all<T>(values: ReadonlyArray<T | PromiseLike<T>>): Promise<any[]>; allSettled<T>(values: ReadonlyArray<T | PromiseLike<T>>): Promise<any[]>; race<T>(values: ReadonlyArray<T | PromiseLike<T>>): Promise<any>; }
                 declare var Promise: PromiseConstructor;
-                interface Error { name: string; message: string; stack?: string; }
-                declare var Error: { new (msg?: string): Error; (msg?: string): Error; };
-                interface Map<K, V> { size: number; get(k: K): V | undefined; set(k: K, v: V): this; has(k: K): boolean; delete(k: K): boolean; clear(): void; forEach(cb: (v: V, k: K) => void): void; }
+                interface Error { name: string; message: string; stack?: string; cause?: unknown; }
+                declare var Error: { new (msg?: string, opts?: any): Error; (msg?: string): Error; };
+                interface Map<K, V> { size: number; get(k: K): V | undefined; set(k: K, v: V): this; has(k: K): boolean; delete(k: K): boolean; clear(): void; forEach(cb: (v: V, k: K) => void): void; entries(): any; keys(): any; values(): any; }
                 declare var Map: { new <K = any, V = any>(): Map<K, V>; };
-                interface Set<T> { size: number; add(v: T): this; has(v: T): boolean; delete(v: T): boolean; clear(): void; forEach(cb: (v: T) => void): void; }
+                interface Set<T> { size: number; add(v: T): this; has(v: T): boolean; delete(v: T): boolean; clear(): void; forEach(cb: (v: T) => void): void; values(): any; }
                 declare var Set: { new <T = any>(vals?: ReadonlyArray<T>): Set<T>; };
                 interface Date { getTime(): number; toISOString(): string; }
                 declare var Date: { new (v?: any): Date; now(): number; };
                 declare var Math: { abs(x: number): number; floor(x: number): number; ceil(x: number): number; round(x: number): number; max(...x: number[]): number; min(...x: number[]): number; pow(x: number, y: number): number; sqrt(x: number): number; random(): number; sin(x: number): number; cos(x: number): number; tan(x: number): number; PI: number; };
                 declare var JSON: { parse(t: string): any; stringify(v: any, r?: any, s?: any): string; };
-                declare var console: { log(...a: any[]): void; error(...a: any[]): void; warn(...a: any[]): void; info(...a: any[]): void; };
+                declare var console: { log(...a: any[]): void; error(...a: any[]): void; warn(...a: any[]): void; info(...a: any[]): void; debug(...a: any[]): void; table(...a: any[]): void; };
                 declare function setTimeout(cb: (...a: any[]) => void, ms?: number): any;
                 declare function clearTimeout(id: any): void;
                 declare function setInterval(cb: (...a: any[]) => void, ms?: number): any;
@@ -852,11 +1241,18 @@ class GoogleWebViewSearcher(
                 declare function parseInt(s: string, r?: number): number;
                 declare function parseFloat(s: string): number;
                 declare function isNaN(n: number): boolean;
-                declare var Object: { keys(o: any): string[]; values(o: any): any[]; entries(o: any): [string, any][]; assign(...a: any[]): any; freeze<T>(o: T): T; };
+                declare var Object: { keys(o: any): string[]; values(o: any): any[]; entries(o: any): [string, any][]; fromEntries(e: any): any; assign(...a: any[]): any; freeze<T>(o: T): T; hasOwn(o: any, k: string | number | symbol): boolean; };
                 declare var Array: { isArray(a: any): a is any[]; from<T = any>(a: any): T[]; };
                 declare var globalThis: any;
                 declare var window: any;
                 declare var document: any;
+                declare var navigator: any;
+                declare var crypto: any;
+                declare var TextEncoder: any;
+                declare var TextDecoder: any;
+                declare var URL: any;
+                declare var URLSearchParams: any;
+                declare var WebSocket: any;
                 declare function fetch(url: any, init?: any): Promise<any>;
                 type Partial<T> = { [P in keyof T]?: T[P]; };
                 type Required<T> = { [P in keyof T]-?: T[P]; };
@@ -869,7 +1265,20 @@ class GoogleWebViewSearcher(
                 type NonNullable<T> = T & {};
                 type ReturnType<T extends (...args: any) => any> = T extends (...args: any) => infer R ? R : any;
             """.trimIndent()
+            loadedLibNames.add("__monolith_fallback_globals.d.ts")
         }
+
+        // دعم خفيف لتعريفات Node.js الشائعة (process, Buffer, __dirname, module, exports, require)
+        tsFilesMap["__monolith_node_shim.d.ts"] = """
+            declare var process: { env: Record<string, string | undefined>; argv: string[]; cwd(): string; exit(code?: number): never; platform: string; version: string; stdout: any; stderr: any; };
+            declare var Buffer: { from(data: any, enc?: string): any; alloc(size: number): any; isBuffer(x: any): boolean; };
+            declare var __dirname: string;
+            declare var __filename: string;
+            declare var require: (id: string) => any;
+            declare var module: { exports: any };
+            declare var exports: any;
+        """.trimIndent()
+        loadedLibNames.add("__monolith_node_shim.d.ts")
 
         val useLocalTs = cachedTsFile.exists() && cachedTsFile.length() > 100_000
         val tsScriptSrc = if (useLocalTs) {
@@ -881,6 +1290,7 @@ class GoogleWebViewSearcher(
         val filesPayloadJson = buildJsonObject {
             tsFilesMap.forEach { (k, v) -> put(k, v) }
         }.toString()
+        val libsArrayJson = JSONArray(loadedLibNames).toString()
 
         val htmlHost = """
             <!DOCTYPE html>
@@ -888,19 +1298,20 @@ class GoogleWebViewSearcher(
             <head><meta charset="utf-8"><script src="$tsScriptSrc"></script></head>
             <body>
             <script>
-              window.__runTsCheck = function(filesJson, entryName, doEmit, inlineOnly, hasRealLib) {
+              window.__runTsCheck = function(filesJson, libsJson, entryName, doEmit, inlineOnly) {
                 try {
                   if (typeof ts === 'undefined') {
                     return JSON.stringify({ ok: false, report: "تعذر تحميل مترجم TypeScript (تأكد من الإنترنت أو ثبّت typescript.js من الترسانة)." });
                   }
                   const files = JSON.parse(filesJson);
+                  const libs = JSON.parse(libsJson || "[]");
                   const opts = {
                     target: ts.ScriptTarget.ES2022,
                     module: ts.ModuleKind.ESNext,
                     jsx: ts.JsxEmit.React,
                     strict: true,
                     noEmit: !doEmit,
-                    noLib: !hasRealLib,
+                    noLib: true, // نمرر جميع ملفات lib.*.d.ts صراحة داخل rootNames لضمان تحميل DOM + ES2022!
                     skipLibCheck: true,
                     skipDefaultLibCheck: true,
                     esModuleInterop: true
@@ -912,7 +1323,7 @@ class GoogleWebViewSearcher(
                       const src = files[clean];
                       return src !== undefined ? ts.createSourceFile(clean, src, langVersion, true) : undefined;
                     },
-                    getDefaultLibFileName: function() { return files["lib.es5.d.ts"] ? "lib.es5.d.ts" : "lib.d.ts"; },
+                    getDefaultLibFileName: function() { return "lib.es5.d.ts"; },
                     writeFile: function(name, text) { emitted[name] = text; },
                     getCurrentDirectory: function() { return ""; },
                     getDirectories: function() { return []; },
@@ -922,14 +1333,11 @@ class GoogleWebViewSearcher(
                     useCaseSensitiveFileNames: function() { return true; },
                     getNewLine: function() { return "\n"; }
                   };
-                  let rootNames;
-                  if (inlineOnly) {
-                    rootNames = [entryName];
-                    if (files["lib.d.ts"]) rootNames.push("lib.d.ts");
-                  } else {
-                    rootNames = Object.keys(files).filter(k => (k.endsWith('.ts') || k.endsWith('.tsx')) && !k.endsWith('.d.ts'));
-                    if (!rootNames.length) rootNames = [entryName];
-                  }
+                  const userRoots = inlineOnly
+                    ? [entryName]
+                    : Object.keys(files).filter(k => (k.endsWith('.ts') || k.endsWith('.tsx')) && !k.endsWith('.d.ts'));
+                  const rootNames = Array.from(new Set([...(userRoots.length ? userRoots : [entryName]), ...libs]));
+
                   const program = ts.createProgram(rootNames, opts, host);
                   const diags = ts.getPreEmitDiagnostics(program);
                   const formatted = diags.map(d => {
@@ -946,6 +1354,7 @@ class GoogleWebViewSearcher(
                   return JSON.stringify({
                     ok: formatted.length === 0,
                     errorCount: formatted.length,
+                    libsLoaded: libs.length,
                     diagnostics: formatted,
                     emitted: emitted
                   });
@@ -991,15 +1400,12 @@ class GoogleWebViewSearcher(
 
                         override fun onPageFinished(view: WebView?, url: String?) {
                             val checkJs = """
-                                (function waitTs(tries) {
+                                (function() {
                                   if (typeof ts !== 'undefined' && typeof window.__runTsCheck === 'function') {
-                                    return window.__runTsCheck(${JSONObject.quote(filesPayloadJson)}, ${JSONObject.quote(targetVirtualPath)}, $emitJs, $isInlineSnippet, $hasRealLib);
-                                  }
-                                  if (tries <= 0) {
-                                    return JSON.stringify({ ok: false, report: "انتهى وقت تحميل مترجم TypeScript داخل WebView." });
+                                    return window.__runTsCheck(${JSONObject.quote(filesPayloadJson)}, ${JSONObject.quote(libsArrayJson)}, ${JSONObject.quote(targetVirtualPath)}, $emitJs, $isInlineSnippet);
                                   }
                                   return "__WAIT__";
-                                })(1);
+                                })();
                             """.trimIndent()
                             fun poll(remaining: Int) {
                                 if (resumed.get()) return
@@ -1033,13 +1439,14 @@ class GoogleWebViewSearcher(
             val obj = json.parseToJsonElement(rawOut).jsonObject
             obj["report"]?.jsonPrimitive?.content?.let { return@withContext false to it }
             val ok = obj["ok"]?.jsonPrimitive?.content == "true"
+            val libsCnt = obj["libsLoaded"]?.jsonPrimitive?.content ?: "0"
             val diags = obj["diagnostics"]?.jsonArray?.map { it.jsonPrimitive.content }.orEmpty()
             val emitted = obj["emitted"]?.jsonObject
             val report = buildString {
                 if (ok) {
-                    append("✓ اجتاز TypeScript الفحص بنجاح (0 أخطاء عبر ${tsFilesMap.size} ملفات).")
+                    append("✓ اجتاز TypeScript الفحص بنجاح (0 أخطاء | مكتبات التعريف المفعّلة: $libsCnt).")
                 } else {
-                    append("تم اكتشاف ${diags.size} خطأ TypeScript:\n")
+                    append("تم اكتشاف ${diags.size} خطأ TypeScript (مكتبات مفعّلة: $libsCnt):\n")
                     append(diags.take(60).joinToString("\n"))
                 }
                 if (emitJs && emitted != null && emitted.isNotEmpty()) {
@@ -1052,6 +1459,172 @@ class GoogleWebViewSearcher(
             ok to report
         } catch (e: Exception) {
             false to "تعذر تحليل مخرجات TypeScript: ${e.message}"
+        }
+    }
+
+    /**
+     * محزّم ومترجم JS/TS/JSX فائق السرعة عبر esbuild-wasm (يعمل محلياً داخل التطبيق حتى بدون Node.js)
+     */
+    @SuppressLint("SetJavaScriptEnabled")
+    suspend fun runEsbuildBundle(
+        entryFile: String,
+        outputFile: String,
+        workspaceRoot: File,
+        cachedEsbuildDir: File,
+        minify: Boolean = true,
+        format: String = "iife"
+    ): Pair<Boolean, String> = withContext(Dispatchers.Main) {
+        val baseCanonical = workspaceRoot.canonicalFile
+        val cleanEntry = entryFile.trimStart('/')
+        if (!File(workspaceRoot, cleanEntry).isFile) {
+            return@withContext false to "ملف الإدخال غير موجود في workspace: $entryFile"
+        }
+
+        val filesMap = linkedMapOf<String, String>()
+        baseCanonical.walkTopDown().onEnter { d ->
+            d.name != ".monolith_vcs" && d.name != ".monolith_logs" && d.name != "node_modules"
+        }.forEach { f ->
+            if (f.isFile && f.extension in setOf("js", "mjs", "cjs", "ts", "tsx", "jsx", "json", "css") && f.length() < 512_000) {
+                filesMap[f.relativeTo(baseCanonical).path] = f.readText()
+            }
+        }
+
+        val localJs = File(cachedEsbuildDir, "browser.min.js")
+        val localWasm = File(cachedEsbuildDir, "esbuild.wasm")
+        val useLocal = localJs.isFile && localJs.length() > 10_000L && localWasm.isFile && localWasm.length() > 100_000L
+        val jsUrl = if (useLocal) "https://esbuild.monolith.local/browser.min.js" else "https://cdn.jsdelivr.net/npm/esbuild-wasm@0.28.2/lib/browser.min.js"
+        val wasmUrl = if (useLocal) "https://esbuild.monolith.local/esbuild.wasm" else "https://cdn.jsdelivr.net/npm/esbuild-wasm@0.28.2/esbuild.wasm"
+
+        val filesJson = buildJsonObject { filesMap.forEach { (k, v) -> put(k, v) } }.toString()
+        val html = """
+            <!DOCTYPE html>
+            <html>
+            <head><meta charset="utf-8"><script src="$jsUrl"></script></head>
+            <body>
+            <script>
+              window.__runEsbuild = async function(filesJson, entry, doMin, fmt) {
+                try {
+                  if (typeof esbuild === 'undefined') throw new Error('esbuild-wasm failed to load');
+                  if (!window.__esbInit) {
+                    await esbuild.initialize({ wasmURL: '$wasmUrl', worker: false });
+                    window.__esbInit = true;
+                  }
+                  const vfs = JSON.parse(filesJson);
+                  function resolveVfs(path, importer) {
+                    let base = path.replace(/^\/+/, '');
+                    if (path.startsWith('.') && importer) {
+                      const dir = importer.includes('/') ? importer.substring(0, importer.lastIndexOf('/')) : '';
+                      const parts = (dir ? dir + '/' + path : path).split('/');
+                      const stack = [];
+                      for (const p of parts) {
+                        if (!p || p === '.') continue;
+                        if (p === '..') stack.pop(); else stack.push(p);
+                      }
+                      base = stack.join('/');
+                    }
+                    const exts = ['', '.ts', '.tsx', '.js', '.jsx', '.mjs', '.json', '/index.ts', '/index.js'];
+                    for (const e of exts) {
+                      if (vfs[base + e] !== undefined) return base + e;
+                    }
+                    return null;
+                  }
+                  const plugin = {
+                    name: 'monolith-vfs',
+                    setup(build) {
+                      build.onResolve({ filter: /.*/ }, args => {
+                        if (/^https?:\/\//.test(args.path)) return { path: args.path, external: true };
+                        const found = resolveVfs(args.path, args.importer);
+                        if (found) return { path: found, namespace: 'vfs' };
+                        return { errors: [{ text: 'Cannot resolve: ' + args.path }] };
+                      });
+                      build.onLoad({ filter: /.*/, namespace: 'vfs' }, args => {
+                        const content = vfs[args.path] || '';
+                        const ext = args.path.split('.').pop();
+                        const loader = ({ ts: 'ts', tsx: 'tsx', jsx: 'jsx', json: 'json', css: 'css' })[ext] || 'js';
+                        return { contents: content, loader: loader };
+                      });
+                    }
+                  };
+                  const result = await esbuild.build({
+                    entryPoints: [entry],
+                    bundle: true,
+                    minify: doMin,
+                    format: fmt,
+                    write: false,
+                    plugins: [plugin]
+                  });
+                  const outText = result.outputFiles && result.outputFiles[0] ? result.outputFiles[0].text : '';
+                  __EsbBridge.done(JSON.stringify({ ok: true, code: outText, warnings: result.warnings || [] }));
+                } catch (e) {
+                  __EsbBridge.done(JSON.stringify({ ok: false, error: String(e && e.message ? e.message : e) }));
+                }
+              };
+            </script>
+            </body>
+            </html>
+        """.trimIndent()
+
+        val rawOut = withTimeoutOrNull(45_000L) {
+            suspendCancellableCoroutine<String?> { cont ->
+                val resumed = AtomicBoolean(false)
+                var wv: WebView? = null
+                fun finish(s: String?) {
+                    if (resumed.compareAndSet(false, true)) {
+                        try { wv?.destroy() } catch (_: Exception) {}
+                        if (cont.isActive) cont.resume(s)
+                    }
+                }
+                wv = WebView(context.applicationContext).apply {
+                    settings.javaScriptEnabled = true
+                    addJavascriptInterface(object {
+                        @JavascriptInterface
+                        fun done(payload: String) = finish(payload)
+                    }, "__EsbBridge")
+                    webViewClient = object : WebViewClient() {
+                        override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+                            val u = request?.url ?: return null
+                            if (u.host != "esbuild.monolith.local") return null
+                            return when (u.path) {
+                                "/index.html" -> WebResourceResponse("text/html", "UTF-8", ByteArrayInputStream(html.toByteArray(Charsets.UTF_8)))
+                                "/browser.min.js" -> if (localJs.isFile) {
+                                    WebResourceResponse("text/javascript", "UTF-8", 200, "OK", mapOf("Access-Control-Allow-Origin" to "*"), FileInputStream(localJs))
+                                } else null
+                                "/esbuild.wasm" -> if (localWasm.isFile) {
+                                    WebResourceResponse("application/wasm", null, 200, "OK", mapOf("Access-Control-Allow-Origin" to "*"), FileInputStream(localWasm))
+                                } else null
+                                else -> null
+                            }
+                        }
+
+                        override fun onPageFinished(view: WebView?, url: String?) {
+                            val safeFmt = if (format in setOf("esm", "iife", "cjs")) format else "iife"
+                            val trigger = "window.__runEsbuild(${JSONObject.quote(filesJson)}, ${JSONObject.quote(cleanEntry)}, $minify, ${JSONObject.quote(safeFmt)});"
+                            view?.evaluateJavascript(trigger, null)
+                        }
+                    }
+                    loadUrl("https://esbuild.monolith.local/index.html")
+                }
+                cont.invokeOnCancellation {
+                    try { wv?.destroy() } catch (_: Exception) {}
+                }
+            }
+        }
+
+        if (rawOut.isNullOrBlank()) return@withContext false to "انتهت مهلة التحزيم بـ esbuild-wasm."
+        return@withContext try {
+            val obj = json.parseToJsonElement(rawOut).jsonObject
+            if (obj["ok"]?.jsonPrimitive?.content == "true") {
+                val bundled = obj["code"]?.jsonPrimitive?.content.orEmpty()
+                val dest = File(workspaceRoot, outputFile.trimStart('/')).canonicalFile
+                if (!dest.path.startsWith(baseCanonical.path)) return@withContext false to "مسار الإخراج غير مسموح: $outputFile"
+                dest.parentFile?.mkdirs()
+                dest.writeText(bundled)
+                true to "تم تحزيم المشروع بنجاح عبر esbuild-wasm → $outputFile (${bundled.toByteArray().size} بايت)"
+            } else {
+                false to "خطأ esbuild: ${obj["error"]?.jsonPrimitive?.content.orEmpty()}"
+            }
+        } catch (e: Exception) {
+            false to "تعذر تحليل ناتج esbuild: ${e.message}"
         }
     }
 
@@ -1120,7 +1693,7 @@ class GoogleWebViewSearcher(
             if (!f.exists()) return "[]"
             val list = f.walkTopDown().filter { it.isFile && !it.absolutePath.contains("/.monolith_vcs/") }
                 .take(150).map { it.relativeTo(baseCanonical).path }.toList()
-            return org.json.JSONArray(list).toString()
+            return JSONArray(list).toString()
         }
     }
 }

@@ -8,6 +8,7 @@ import com.yahea.bot.automation.AgentEngine
 import com.yahea.bot.automation.MemoryAndTaskEngine
 import com.yahea.bot.automation.PyodidePythonEngine
 import com.yahea.bot.automation.TerminalWorkspaceExecutor
+import com.yahea.bot.automation.TermuxBridgeManager
 import com.yahea.bot.automation.WorkspaceToolExecutor
 import com.yahea.bot.data.BotDatabase
 import com.yahea.bot.data.BotEntity
@@ -127,6 +128,7 @@ class AppContainer(val app: Application) {
     val keyManager: SmartKeyManager by lazy { SmartKeyManager(database.apiKeyDao()) }
     val googleSearcher: GoogleWebViewSearcher by lazy { GoogleWebViewSearcher(app, json) }
     val terminalExecutor: TerminalWorkspaceExecutor by lazy { TerminalWorkspaceExecutor(app) }
+    val termuxBridge: TermuxBridgeManager by lazy { TermuxBridgeManager(app) }
     val workspaceTools: WorkspaceToolExecutor by lazy { WorkspaceToolExecutor(app, json, okHttpClient) }
     val pyodideEngine: PyodidePythonEngine by lazy { PyodidePythonEngine(app, json) }
     val memoryAndTaskEngine: MemoryAndTaskEngine by lazy { MemoryAndTaskEngine(app, database, json) }
@@ -150,6 +152,7 @@ class AppContainer(val app: Application) {
             geminiClient = geminiClient,
             voiceManager = voiceManager,
             terminalExecutor = terminalExecutor,
+            termuxBridge = termuxBridge,
             workspaceTools = workspaceTools,
             pyodideEngine = pyodideEngine,
             memoryAndTaskEngine = memoryAndTaskEngine,
@@ -172,11 +175,11 @@ class AppContainer(val app: Application) {
                     BotEntity(
                         id = "default-monolith-agent",
                         name = "Monolith AI • الوكيل الهندسي الشامل",
-                        description = "مساعد ذكي متكامل مع Python 3، مختبر WebView، TypeScript، SQLite، الذاكرة الدائمة، GitHub، والتحكم بالهاتف",
+                        description = "مساعد ذكي مع جسر Termux الكامل، Git، Python 3، esbuild، TypeScript، FFmpeg/OCR، بناء APK، أتمتة WebView، ADB، والتحكم بالهاتف",
                         systemPrompt = """
-                            أنت Monolith، وكيل هندسة برمجيات وذكاء اصطناعي احترافي تعمل على هاتف Android 13 (Realme GT Master Edition).
-                            تمتلك ترسانة كاملة: Python 3 العلمي (NumPy/Pandas/SymPy/Matplotlib)، اختبار صفحات الويب البصري عبر WebView، الطرفية المستمرة + العمليات الخلفية، TypeScript، تعديل الملفات الدقيق بالباتش، البحث بـ Grep، إدارة الإصدارات المحلية وGitHub، SQLite، قراءة PDF/DOCX/XLSX، الذاكرة الدائمة FTS4، الوكلاء الفرعيين، البحث المتقدم، والتحكم الكامل بالهاتف.
-                            تحدث باللغة العربية الواضحة، ونفّذ المهام عملياً بالأدوات مباشرة، واختبر أكوادك وصفحات الويب قبل تسليمها للمستخدم.
+                            أنت Monolith، وكيل هندسة برمجيات وذكاء اصطناعي احترافي تعمل على هاتف Android 13 (Realme GT Master Edition • arm64-v8a).
+                            تمتلك ترسانة كاملة ومتقدمة: جسر Termux الكامل (الوصول لكل ملفات وأدوات Linux/ARM64)، Git الحقيقي، Python 3 العلمي (Pyodide وTermux)، TypeScript ES2022/DOM + محزّم esbuild، أتمتة متصفح Chromium الكاملة (تفاعل متتالي + التقاط Network/Console)، FFmpeg/FFprobe/ImageMagick/Tesseract OCR (عربي+إنجليزي)، بناء وتوقيع APK، Wireless ADB، الفحص والتنسيق (ruff/eslint/prettier)، SQLite، قراءة المستندات، الذاكرة الدائمة FTS4، الوكلاء الفرعيين، البحث المتقدم، والتحكم الكامل بالهاتف.
+                            تحدث باللغة العربية الواضحة، نفّذ المهام عملياً بالأدوات مباشرة، واختبر أكوادك وصفحاتك قبل تسليمها.
                         """.trimIndent(),
                         modelId = "gemini-3.8-flash",
                         thinkingSupportType = ThinkingSupportType.LEVEL.name,

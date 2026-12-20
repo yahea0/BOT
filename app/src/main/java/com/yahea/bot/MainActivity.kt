@@ -12,6 +12,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.core.content.ContextCompat
+import com.yahea.bot.automation.TermuxBridgeManager
 import com.yahea.bot.ui.MainViewModel
 import com.yahea.bot.ui.screens.ChatScreen
 import com.yahea.bot.ui.theme.MonolithGlassTheme
@@ -60,6 +61,11 @@ class MainActivity : ComponentActivity() {
             needed += Manifest.permission.READ_MEDIA_AUDIO
         } else {
             needed += Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+
+        val termuxBridge = (application as BotApplication).container.termuxBridge
+        if (termuxBridge.isTermuxInstalled()) {
+            needed += TermuxBridgeManager.PERMISSION_RUN_COMMAND
         }
 
         val missing = needed.filter {

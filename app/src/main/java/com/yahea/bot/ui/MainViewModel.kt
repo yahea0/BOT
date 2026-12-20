@@ -10,6 +10,7 @@ import androidx.lifecycle.viewModelScope
 import com.yahea.bot.BotApplication
 import com.yahea.bot.automation.AgentUiState
 import com.yahea.bot.automation.BotAccessibilityService
+import com.yahea.bot.automation.TermuxBridgeManager
 import com.yahea.bot.data.ApiKeyEntity
 import com.yahea.bot.data.BotEntity
 import com.yahea.bot.data.ChatMessageEntity
@@ -100,6 +101,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _batteryOptimizationIgnored = MutableStateFlow(false)
     val batteryOptimizationIgnored: StateFlow<Boolean> = _batteryOptimizationIgnored.asStateFlow()
 
+    private val _termuxInstalled = MutableStateFlow(false)
+    val termuxInstalled: StateFlow<Boolean> = _termuxInstalled.asStateFlow()
+
+    private val _termuxPermissionGranted = MutableStateFlow(false)
+    val termuxPermissionGranted: StateFlow<Boolean> = _termuxPermissionGranted.asStateFlow()
+
+    private val _termuxStatusReport = MutableStateFlow("اضغط «فحص الاتصال» لمعاينة حالة جسر Termux والأدوات المثبتة.")
+    val termuxStatusReport: StateFlow<String> = _termuxStatusReport.asStateFlow()
+
+    private val _termuxOutput = MutableStateFlow("جاهز لتنفيذ أوامر Linux/ARM64 مباشرة داخل Termux...")
+    val termuxOutput: StateFlow<String> = _termuxOutput.asStateFlow()
+
+    private val _isRunningTermux = MutableStateFlow(false)
+    val isRunningTermux: StateFlow<Boolean> = _isRunningTermux.asStateFlow()
+
+    private val _isCheckingTermux = MutableStateFlow(false)
+    val isCheckingTermux: StateFlow<Boolean> = _isCheckingTermux.asStateFlow()
+
+    private val _isInstallingTermuxSuite = MutableStateFlow(false)
+    val isInstallingTermuxSuite: StateFlow<Boolean> = _isInstallingTermuxSuite.asStateFlow()
+
     private val _googleAccountLoggedIn = MutableStateFlow(container.googleSearcher.hasGoogleSessionCookies())
     val googleAccountLoggedIn: StateFlow<Boolean> = _googleAccountLoggedIn.asStateFlow()
 
@@ -147,6 +169,85 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val pm = ctx.getSystemService(PowerManager::class.java)
         _batteryOptimizationIgnored.value = pm.isIgnoringBatteryOptimizations(ctx.packageName)
         _googleAccountLoggedIn.value = container.googleSearcher.hasGoogleSessionCookies()
+        _termuxInstalled.value = container.termuxBridge.isTermuxInstalled()
+        _termuxPermissionGranted.value = container.termuxBridge.isRunCommandPermissionGranted()
+    }
+
+    fun refreshTermuxStatus(runLiveProbe: Boolean = false) {
+        val installed = container.termuxBridge.isTermuxInstalled()
+        val granted = container.termuxBridge.isRunCommandPermissionGranted()
+        _termuxInstalled.value = installed
+        _termuxPermissionGranted.value = granted
+
+        if (!runLiveProbe) {
+            if (!installed) {
+                _termuxStatusReport.value = "تطبيق Termux (com.termux) غير مثبت على الجهاز."
+            } else if (!granted) {
+                _termuxStatusReport.value = "Termux مثبت ✓ — امنح صلاحية RUN_COMMAND ثم فعّل allow-external-apps = true."
+            }
+            return
+        }
+        if (_isCheckingTermux.value) return
+        viewModelScope.launch {
+            _isCheckingTermux.value = true
+            try {
+                val (_, report) = container.termuxBridge.getStatusAndToolsReport()
+                _termuxStatusReport.value = report
+            } finally {
+                _isCheckingTermux.value = false
+            }
+        }
+    }
+
+    fun runQuickTermuxCommand(command: String) {
+        if (command.isBlank() || _isRunningTermux.value) return
+        viewModelScope.launch {
+            _isRunningTermux.value = true
+            try {
+                val (_, out) = container.termuxBridge.execPersistent(command, timeoutSeconds = 90)
+                _termuxOutput.value = "$ $command\n$out"
+            } finally {
+                _isRunningTermux.value = false
+            }
+        }
+    }
+
+    fun resetTermuxSession() {
+        container.termuxBridge.resetSession()
+        _termuxOutput.value = "تمت إعادة تعيين جلسة Termux إلى المسار الرئيسي (~) ✓"
+    }
+
+    fun installTermuxSuite(suite: String) {
+        if (_isInstallingTermuxSuite.value) return
+        viewModelScope.launch {
+            _isInstallingTermuxSuite.value = true
+            _termuxOutput.value = "جاري تثبيت حزمة ($suite) داخل Termux... قد يستغرق ذلك بضع دقائق."
+            try {
+                val (ok, out) = container.termuxBridge.installSuite(suite)
+                _termuxOutput.value = out
+                _toastMessage.value = if (ok) "اكتمل تثبيت حزمة Termux ($suite) ✓" else "انتهى تثبيت ($suite) مع تنبيهات — راجع المخرجات."
+                val (_, report) = container.termuxBridge.getStatusAndToolsReport()
+                _termuxStatusReport.value = report
+            } finally {
+                _isInstallingTermuxSuite.value = false
+            }
+        }
+    }
+
+    fun openTermuxApp() {
+        val ok = container.termuxBridge.openTermuxApp()
+        if (!ok) {
+            _toastMessage.value = "تطبيق Termux غير مثبت على الهاتف."
+        }
+    }
+
+    fun copyTermuxEnableCommand() {
+        FileUtils.copyToClipboard(
+            getApplication(),
+            "Termux External Apps",
+            TermuxBridgeManager.ALLOW_EXTERNAL_APPS_CMD
+        )
+        _toastMessage.value = "تم نسخ أمر التفعيل — الصقه وشغّله مرة واحدة داخل تطبيق Termux."
     }
 
     fun refreshGoogleAccountSession() {
@@ -173,9 +274,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val (ok, msg) = container.workspaceTools.setupAndInspectToolchain(action)
                 _toastMessage.value = msg
-                if (ok) {
-                    val (_, report) = container.workspaceTools.setupAndInspectToolchain("inspect")
-                    _toolchainReport.value = report
+                val (_, report) = container.workspaceTools.setupAndInspectToolchain("inspect")
+                _toolchainReport.value = report
+                if (!ok && msg.isBlank()) {
+                    _toastMessage.value = "تعذر إكمال التثبيت."
                 }
             } finally {
                 _isInstallingTool.value = false

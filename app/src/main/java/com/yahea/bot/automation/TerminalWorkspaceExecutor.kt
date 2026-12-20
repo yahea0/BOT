@@ -7,6 +7,7 @@ import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.zip.ZipFile
 
 data class ShellExecutionResult(
     val exitCode: Int,
@@ -50,24 +51,29 @@ class TerminalWorkspaceExecutor(private val context: Context) {
         persistentEnv.clear()
     }
 
+    private fun jarContainsDex(file: File): Boolean {
+        if (!file.isFile || file.length() < 100L) return false
+        return runCatching {
+            ZipFile(file).use { zf ->
+                zf.entries().asSequence().any { it.name.endsWith(".dex", ignoreCase = true) }
+            }
+        }.getOrDefault(false)
+    }
+
     private fun buildEnvironment(pb: ProcessBuilder) {
         val binDir = File(toolsRoot, "bin").apply { mkdirs() }
         val libDir = File(toolsRoot, "lib").apply { mkdirs() }
         val dexDir = File(toolsRoot, "dex").apply { mkdirs() }
-        val termuxBin = "/data/data/com.termux/files/usr/bin"
-        val termuxLib = "/data/data/com.termux/files/usr/lib"
 
         val basePath = pb.environment()["PATH"] ?: "/system/bin:/system/xbin:/vendor/bin"
         val composedPath = buildList {
             add(binDir.absolutePath)
-            if (File(termuxBin).exists()) add(termuxBin)
             add(basePath)
         }.joinToString(":")
 
         val existingLd = pb.environment()["LD_LIBRARY_PATH"].orEmpty()
         val composedLd = buildList {
             add(libDir.absolutePath)
-            if (File(termuxLib).exists()) add(termuxLib)
             if (existingLd.isNotBlank()) add(existingLd)
         }.joinToString(":")
 
@@ -75,10 +81,43 @@ class TerminalWorkspaceExecutor(private val context: Context) {
         pb.environment()["WORKSPACE"] = workspaceRoot.absolutePath
         pb.environment()["TOOLS_DIR"] = toolsRoot.absolutePath
         pb.environment()["DEX_DIR"] = dexDir.absolutePath
+        pb.environment()["ANDROID_JAR"] = File(libDir, "android.jar").absolutePath
         pb.environment()["TMPDIR"] = tmpDir.absolutePath
         pb.environment()["PATH"] = composedPath
         if (composedLd.isNotBlank()) pb.environment()["LD_LIBRARY_PATH"] = composedLd
         persistentEnv.forEach { (k, v) -> pb.environment()[k] = v }
+    }
+
+    /**
+     * تعريف دوال shell داخلية لـ javac / dx / d8 حتى لا يمنع SELinux تشغيل سكربتات من filesDir (ExitCode 126)
+     * مع منع استدعاء dalvikvm على ملفات JVM .class غير المحولة إلى DEX.
+     */
+    private fun buildShellPrelude(): String {
+        val dexDir = File(toolsRoot, "dex")
+        val ecjFile = File(dexDir, "ecj.jar")
+        val dxFile = File(dexDir, "dx.jar")
+        val ecjDexOk = jarContainsDex(ecjFile)
+        val dxDexOk = jarContainsDex(dxFile)
+
+        return buildString {
+            append("javac() {\n")
+            if (ecjDexOk) {
+                append("  dalvikvm -cp \"${ecjFile.absolutePath}\" org.eclipse.jdt.internal.compiler.batch.Main \"\$@\"\n")
+            } else {
+                append("  echo \"خطأ: ecj.jar غير محوّل لصيغة classes.dex (dalvikvm لا يشغل .class). استخدم أداة termux_exec مع javac/ecj في Termux أو استبدل ecj.jar بنسخة DEX.\" >&2\n")
+                append("  return 127\n")
+            }
+            append("}\n")
+
+            append("dx() {\n")
+            if (dxDexOk) {
+                append("  dalvikvm -cp \"${dxFile.absolutePath}\" com.android.dx.command.Main \"\$@\"\n")
+            } else {
+                append("  echo \"خطأ: dx.jar غير محوّل لصيغة classes.dex (dalvikvm لا يشغل .class). استخدم أداة termux_exec (d8/dx) أو android_apk_build عبر Termux.\" >&2\n")
+                append("  return 127\n")
+            }
+            append("}\n")
+        }
     }
 
     suspend fun runShellCommand(command: String, timeoutSeconds: Int = 25): ShellExecutionResult =
@@ -88,7 +127,6 @@ class TerminalWorkspaceExecutor(private val context: Context) {
                 currentWorkingDir = workspaceRoot
             }
 
-            // التقاط أوامر export البسيطة لتثبيتها في الجلسة
             Regex("^\\s*export\\s+([A-Za-z_][A-Za-z0-9_]*)=(.+)$", RegexOption.MULTILINE)
                 .findAll(command)
                 .forEach { m ->
@@ -101,6 +139,7 @@ class TerminalWorkspaceExecutor(private val context: Context) {
 
             val pwdMarker = "__MONOLITH_PWD__:"
             val wrappedCmd = buildString {
+                append(buildShellPrelude())
                 append(command.trimEnd())
                 append('\n')
                 append("__MONOLITH_EC=$?\n")
@@ -211,7 +250,7 @@ class TerminalWorkspaceExecutor(private val context: Context) {
         val omitted = (lines.size - 110).coerceAtLeast(0)
         return buildString {
             append(head)
-            append("\n\n... [تم اختصار $omitted سطر (إجمالي ${lines.size} سطر / ${raw.length} حرف) — الناتج الكامل محفوظ في: .monolith_logs/$logName (اقرأه عبر workspace_read_file أو ابحث فيه عبر workspace_grep)] ...\n\n")
+            append("\n\n... [تم اختصار $omitted سطر (إجمالي ${lines.size} سطر / ${raw.length} حرف) — الناتج الكامل محفوظ في: .monolith_logs/$logName] ...\n\n")
             append(tail)
         }
     }
@@ -229,7 +268,8 @@ class TerminalWorkspaceExecutor(private val context: Context) {
                 val logFile = File(logsDir, "$id.log")
                 logFile.writeText("")
                 try {
-                    val pb = ProcessBuilder("sh", "-c", command)
+                    val fullCmd = "${buildShellPrelude()}\n$command"
+                    val pb = ProcessBuilder("sh", "-c", fullCmd)
                     pb.directory(currentWorkingDir)
                     buildEnvironment(pb)
                     pb.redirectErrorStream(true)

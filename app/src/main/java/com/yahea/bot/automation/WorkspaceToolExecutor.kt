@@ -17,7 +17,6 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -39,6 +38,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.zip.InflaterInputStream
 import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
@@ -56,6 +56,29 @@ class WorkspaceToolExecutor(
     fun workspaceDir(): File = File(context.filesDir, "workspace").apply { mkdirs() }
     fun toolsDir(): File = File(context.filesDir, "tools").apply { mkdirs() }
     private fun vcsDir(): File = File(workspaceDir(), ".monolith_vcs").apply { mkdirs() }
+
+    private fun jarContainsDex(file: File): Boolean {
+        if (!file.isFile || file.length() < 100L) return false
+        return runCatching {
+            ZipFile(file).use { zf ->
+                zf.entries().asSequence().any { it.name.endsWith(".dex", ignoreCase = true) }
+            }
+        }.getOrDefault(false)
+    }
+
+    private fun hasValidWasmMagic(file: File): Boolean {
+        if (!file.isFile || file.length() < 1024L) return false
+        return runCatching {
+            FileInputStream(file).use { fis ->
+                val h = ByteArray(4)
+                fis.read(h) == 4 &&
+                    h[0] == 0x00.toByte() &&
+                    h[1] == 0x61.toByte() &&
+                    h[2] == 0x73.toByte() &&
+                    h[3] == 0x6d.toByte()
+            }
+        }.getOrDefault(false)
+    }
 
     fun safeResolve(relativePath: String): File? {
         val base = workspaceDir().canonicalFile
@@ -695,7 +718,7 @@ class WorkspaceToolExecutor(
         }
 
         val tokens = mutableListOf<String>()
-        var rem = expr.trimStart('.')
+        val rem = expr.trimStart('.')
         val regex = Regex("([^.\\[\\]]+)|\\[(\\d+|\\*)\\]")
         for (m in regex.findAll(rem)) {
             val k = m.groupValues[1].ifEmpty { m.groupValues[2] }
@@ -760,7 +783,7 @@ class WorkspaceToolExecutor(
         val renderedImages = mutableListOf<Pair<String, String>>()
         val sb = StringBuilder()
 
-        var totalPages = 0
+        var totalPages: Int
         if (renderPdfPages) {
             runCatching {
                 ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
@@ -1186,33 +1209,16 @@ class WorkspaceToolExecutor(
     suspend fun setupAndInspectToolchain(action: String): Pair<Boolean, String> = withContext(Dispatchers.IO) {
         val runtimeDir = File(toolsDir(), "runtime").apply { mkdirs() }
         val tsLibsDir = File(runtimeDir, "ts_libs").apply { mkdirs() }
+        val esbuildDir = File(runtimeDir, "esbuild").apply { mkdirs() }
+        val libDir = File(toolsDir(), "lib").apply { mkdirs() }
         val dexDir = File(toolsDir(), "dex").apply { mkdirs() }
-        val binDir = File(toolsDir(), "bin").apply { mkdirs() }
         val pyodideDir = File(runtimeDir, "pyodide").apply { mkdirs() }
         val tsFile = File(runtimeDir, "typescript.js")
         val ecjFile = File(dexDir, "ecj.jar")
         val dxFile = File(dexDir, "dx.jar")
-
-        fun writeJavaWrappers() {
-            if (ecjFile.exists()) {
-                val javac = File(binDir, "javac")
-                javac.writeText(
-                    """#!/system/bin/sh
-exec dalvikvm -cp "${ecjFile.absolutePath}" org.eclipse.jdt.internal.compiler.batch.Main "$@"
-"""
-                )
-                javac.setExecutable(true, false)
-            }
-            if (dxFile.exists()) {
-                val dx = File(binDir, "dx")
-                dx.writeText(
-                    """#!/system/bin/sh
-exec dalvikvm -cp "${dxFile.absolutePath}" com.android.dx.command.Main "$@"
-"""
-                )
-                dx.setExecutable(true, false)
-            }
-        }
+        val androidJarFile = File(libDir, "android.jar")
+        val esbuildJs = File(esbuildDir, "browser.min.js")
+        val esbuildWasm = File(esbuildDir, "esbuild.wasm")
 
         fun installTypescript(): Pair<Boolean, String> {
             val r = downloadToFileWithMirrors(
@@ -1223,11 +1229,20 @@ exec dalvikvm -cp "${dxFile.absolutePath}" com.android.dx.command.Main "$@"
                 tsFile
             )
             if (r.isFailure) return false to "فشل تنزيل TypeScript: ${r.exceptionOrNull()?.message}"
-            val libs = listOf("lib.es5.d.ts", "lib.dom.d.ts")
-            var libsOk = 0
-            for (libName in libs) {
+
+            // تنزيل lib.es5, lib.dom, lib.dom.iterable, lib.es2022.full وكل المراجع التابعة لها تلقائياً (BFS)
+            val queue = ArrayDeque<String>()
+            val visited = mutableSetOf<String>()
+            listOf("lib.es5.d.ts", "lib.dom.d.ts", "lib.dom.iterable.d.ts", "lib.es2022.full.d.ts").forEach {
+                queue.addLast(it)
+            }
+            val refRegex = Regex("""///\s*<reference\s+lib="([^"]+)"\s*/>""")
+            var downloadedOk = 0
+            while (queue.isNotEmpty() && visited.size < 85) {
+                val libName = queue.removeFirst()
+                if (!visited.add(libName)) continue
                 val libDest = File(tsLibsDir, libName)
-                if (!libDest.exists() || libDest.length() < 500) {
+                val ready = if (!libDest.exists() || libDest.length() < 120) {
                     val lr = downloadToFileWithMirrors(
                         listOf(
                             "https://cdn.jsdelivr.net/npm/typescript@5.6.3/lib/$libName",
@@ -1235,12 +1250,58 @@ exec dalvikvm -cp "${dxFile.absolutePath}" com.android.dx.command.Main "$@"
                         ),
                         libDest
                     )
-                    if (lr.isSuccess) libsOk++
+                    lr.isSuccess
                 } else {
-                    libsOk++
+                    true
+                }
+                if (ready) {
+                    downloadedOk++
+                    runCatching {
+                        val content = libDest.readText()
+                        refRegex.findAll(content).forEach { m ->
+                            val refFile = "lib.${m.groupValues[1].trim()}.d.ts"
+                            if (refFile !in visited) queue.addLast(refFile)
+                        }
+                    }
                 }
             }
-            return true to "تم تثبيت TypeScript 5.6.3 محلياً (${tsFile.length() / 1024} KB) + مكتبات التعريف ($libsOk/${libs.size}) ✓"
+            return true to "تم تثبيت TypeScript 5.6.3 (${tsFile.length() / 1024} KB) + كامل مكتبات ES2022 & DOM ($downloadedOk ملف .d.ts) ✓"
+        }
+
+        fun installEsbuildWasm(): Pair<Boolean, String> {
+            val r1 = downloadToFileWithMirrors(
+                listOf(
+                    "https://cdn.jsdelivr.net/npm/esbuild-wasm@0.28.2/lib/browser.min.js",
+                    "https://unpkg.com/esbuild-wasm@0.28.2/lib/browser.min.js"
+                ),
+                esbuildJs
+            )
+            if (r1.isFailure) return false to "فشل تنزيل esbuild browser.min.js: ${r1.exceptionOrNull()?.message}"
+            val r2 = downloadToFileWithMirrors(
+                listOf(
+                    "https://cdn.jsdelivr.net/npm/esbuild-wasm@0.28.2/esbuild.wasm",
+                    "https://unpkg.com/esbuild-wasm@0.28.2/esbuild.wasm"
+                ),
+                esbuildWasm
+            )
+            if (r2.isFailure || !hasValidWasmMagic(esbuildWasm)) {
+                return false to "فشل تنزيل أو التحقق من esbuild.wasm: ${r2.exceptionOrNull()?.message ?: "ترويسة WASM غير صالحة"}"
+            }
+            return true to "تم تثبيت محزّم esbuild-wasm 0.28.2 محلياً (${esbuildWasm.length() / (1024 * 1024)} MB) ✓"
+        }
+
+        fun installAndroidJar(): Pair<Boolean, String> {
+            val r = downloadToFileWithMirrors(
+                listOf(
+                    "https://raw.githubusercontent.com/Sable/android-platforms/master/android-33/android.jar"
+                ),
+                androidJarFile
+            )
+            return if (r.isSuccess && androidJarFile.length() > 5_000_000L) {
+                true to "تم تثبيت android.jar (API 33 — ${androidJarFile.length() / (1024 * 1024)} MB) في tools/lib/android.jar ✓"
+            } else {
+                false to "فشل تنزيل android.jar: ${r.exceptionOrNull()?.message ?: "ملف غير مكتمل"}"
+            }
         }
 
         fun installEcj(): Pair<Boolean, String> {
@@ -1251,11 +1312,11 @@ exec dalvikvm -cp "${dxFile.absolutePath}" com.android.dx.command.Main "$@"
                 ),
                 ecjFile
             )
-            return if (r.isSuccess) {
-                writeJavaWrappers()
-                true to "تم تثبيت Eclipse Java Compiler (ecj.jar - ${ecjFile.length() / 1024} KB) + أمر javac داخل tools/bin ✓"
+            if (r.isFailure) return false to "فشل تنزيل ecj.jar: ${r.exceptionOrNull()?.message}"
+            return if (jarContainsDex(ecjFile)) {
+                true to "تم تثبيت ecj.jar (DEX صالح ✓)"
             } else {
-                false to "فشل تنزيل ecj.jar: ${r.exceptionOrNull()?.message}"
+                false to "تنبيه صادق: تم تنزيل ecj.jar (${ecjFile.length() / 1024} KB) لكنه يحتوي بايتكود JVM (.class) وليس classes.dex، لذا dalvikvm على Android 13 لا يشغّله مباشرة. استخدم Termux عبر termux_setup_tools(suite='android_build') لبناء Java وAPK بأداء أصلي كامل!"
             }
         }
 
@@ -1267,11 +1328,11 @@ exec dalvikvm -cp "${dxFile.absolutePath}" com.android.dx.command.Main "$@"
                 ),
                 dxFile
             )
-            return if (r.isSuccess) {
-                writeJavaWrappers()
-                true to "تم تثبيت Android DEX (dx.jar - ${dxFile.length() / 1024} KB) + أمر dx داخل tools/bin ✓"
+            if (r.isFailure) return false to "فشل تنزيل dx.jar: ${r.exceptionOrNull()?.message}"
+            return if (jarContainsDex(dxFile)) {
+                true to "تم تثبيت dx.jar (DEX صالح ✓)"
             } else {
-                false to "فشل تنزيل dx.jar: ${r.exceptionOrNull()?.message}"
+                false to "تنبيه صادق: dx.jar يحتوي بايتكود JVM (.class) وليس classes.dex. استخدم Termux (d8/dx) عبر termux_setup_tools(suite='android_build') لترجمة وبناء وتوقيع APK كاملة."
             }
         }
 
@@ -1280,40 +1341,57 @@ exec dalvikvm -cp "${dxFile.absolutePath}" com.android.dx.command.Main "$@"
             val coreFiles = listOf("pyodide.js", "pyodide.asm.js", "pyodide.asm.wasm", "python_stdlib.zip", "pyodide-lock.json")
             for (name in coreFiles) {
                 val out = File(pyodideDir, name)
-                if (!out.exists() || out.length() < 100) {
+                val valid = out.exists() && out.length() > 500 &&
+                    (name != "pyodide.asm.wasm" || hasValidWasmMagic(out))
+                if (!valid) {
                     val r = downloadToFileWithMirrors(listOf("$base/$name"), out)
                     if (r.isFailure) {
                         return false to "فشل تنزيل $name: ${r.exceptionOrNull()?.message}"
                     }
                 }
             }
-            return true to "تم تثبيت نواة Python 3 (Pyodide v0.27.5) محلياً للعمل بلا إنترنت + تنزيل الحزم تلقائياً عند الطلب ✓"
+            val wasmOk = hasValidWasmMagic(File(pyodideDir, "pyodide.asm.wasm"))
+            return wasmOk to if (wasmOk) {
+                "تم تثبيت والتحقق من نواة Python 3 (Pyodide v0.27.5 + ترويسة WASM سليمة) ✓"
+            } else {
+                "فشل التحقق من ترويسة pyodide.asm.wasm."
+            }
         }
 
         when (action.lowercase().trim()) {
             "inspect" -> {
-                writeJavaWrappers()
-                val binFiles = binDir.listFiles()?.map { it.name }.orEmpty()
-                val tsLibsCount = tsLibsDir.listFiles()?.count { it.name.endsWith(".d.ts") } ?: 0
-                val pyCoreOk = File(pyodideDir, "pyodide.js").exists() && File(pyodideDir, "pyodide.asm.wasm").exists()
-                val termuxInstalled = File("/data/data/com.termux/files/usr/bin").exists()
+                val tsLibFiles = tsLibsDir.listFiles()?.filter { it.name.endsWith(".d.ts") }.orEmpty()
+                val hasDom = tsLibFiles.any { it.name.equals("lib.dom.d.ts", true) }
+                val hasEs2022 = tsLibFiles.any { it.name.contains("es2022", true) }
+                val pyCoreOk = File(pyodideDir, "pyodide.js").isFile &&
+                    File(pyodideDir, "pyodide.asm.js").isFile &&
+                    hasValidWasmMagic(File(pyodideDir, "pyodide.asm.wasm")) &&
+                    File(pyodideDir, "python_stdlib.zip").isFile &&
+                    File(pyodideDir, "pyodide-lock.json").isFile
+                val esbuildOk = esbuildJs.isFile && hasValidWasmMagic(esbuildWasm)
+                val ecjDexOk = jarContainsDex(ecjFile)
+                val dxDexOk = jarContainsDex(dxFile)
+                val androidJarOk = androidJarFile.isFile && androidJarFile.length() > 5_000_000L
+
                 true to buildString {
-                    append("=== حالة ترسانة الأدوات المدمجة (مستقلة عن Termux) ===\n")
-                    append("• معمارية المعالج: ${Build.SUPPORTED_ABIS.joinToString(", ")}\n")
-                    append("• Python 3 العلمي (Pyodide WASM): ${if (pyCoreOk) "مثبت محلياً ✓ (والحزم تُحمّل وتُخزّن تلقائياً)" else "تلقائي من CDN — يُنصح بالتثبيت المحلي"}\n")
-                    append("• مترجم TypeScript (tsc): ${if (tsFile.exists()) "مثبت محلياً (${tsFile.length() / 1024} KB) | مكتبات lib: $tsLibsCount ✓" else "غير مثبت محلياً (يستخدم تعريفات مدمجة مؤقتة)"}\n")
-                    append("• Java Runtime (dalvikvm): ecj.jar=${if (ecjFile.exists()) "مثبت ✓" else "غير مثبت"} | dx.jar=${if (dxFile.exists()) "مثبت ✓" else "غير مثبت"}\n")
+                    append("=== الفحص الفعلي الصادق للترسانة المدمجة ===\n")
+                    append("• المعمارية: ${Build.SUPPORTED_ABIS.joinToString(", ")}\n")
+                    append("• Python 3 (Pyodide v0.27.5 WASM): ${if (pyCoreOk) "مثبت ومتحقق من WASM ✓" else "تلقائي من CDN — اضغط تنزيل Pyodide للعمل بلا إنترنت"}\n")
+                    append("• TypeScript 5.6.3 (tsc): ${if (tsFile.exists()) "مثبت ✓ (${tsFile.length() / 1024} KB)" else "تلقائي من CDN"} | مكتبات lib: ${tsLibFiles.size} (DOM=${if (hasDom) "✓" else "✕"}, ES2022=${if (hasEs2022) "✓" else "✕"})\n")
+                    append("• محزّم esbuild-wasm (0.28.2): ${if (esbuildOk) "مثبت محلياً ✓" else "تلقائي من CDN — يُنصح بتنزيله للسرعة"}\n")
+                    append("• android.jar (API 33): ${if (androidJarOk) "مثبت محلياً ✓ (${androidJarFile.length() / (1024 * 1024)} MB)" else "غير مثبت محلياً"}\n")
+                    append("• ecj.jar (dalvikvm DEX): ${if (ecjDexOk) "DEX صالح ✓" else if (ecjFile.exists()) "بايتكود JVM .class (لا يعمل مع dalvikvm — استخدم Termux)" else "غير مثبت (مُوصى عبر Termux)"}\n")
+                    append("• dx.jar (dalvikvm DEX): ${if (dxDexOk) "DEX صالح ✓" else if (dxFile.exists()) "بايتكود JVM .class (لا يعمل مع dalvikvm — استخدم Termux)" else "غير مثبت (مُوصى عبر Termux)"}\n")
                     append("• SQLite FTS4 + SQL Engine: مدمج أصلياً ✓\n")
-                    append("• WebView Test Render (HTML5/JS): مدمج أصلياً ✓\n")
-                    append("• أدوات tools/bin: ${if (binFiles.isEmpty()) "فارغ" else binFiles.joinToString(", ")}\n")
-                    append("• Termux: غير مطلوب (جميع الأدوات تعمل داخل التطبيق مباشرة)${if (termuxInstalled) " — مرتبط كخيار إضافي ✓" else ""}")
+                    append("• Chromium Headless Automation (browser_automate + webview_test_render): مدمج أصلياً ✓\n")
+                    append("• جسر Termux (git, python3, node, esbuild, clang, rust, go, ffmpeg, magick, tesseract OCR, aapt2/d8/apksigner, ssh/scp/rsync, adb, rg, fd, ruff, eslint, prettier): افتح تبويب Termux للتحقق والتثبيت.")
                 }
             }
 
             "install_all" -> {
                 val results = mutableListOf<String>()
                 var allOk = true
-                listOf(installPyodide(), installTypescript(), installEcj(), installDx()).forEach { (ok, msg) ->
+                listOf(installPyodide(), installTypescript(), installEsbuildWasm(), installAndroidJar()).forEach { (ok, msg) ->
                     if (!ok) allOk = false
                     results.add("${if (ok) "✓" else "✕"} $msg")
                 }
@@ -1321,11 +1399,13 @@ exec dalvikvm -cp "${dxFile.absolutePath}" com.android.dx.command.Main "$@"
             }
 
             "install_typescript" -> installTypescript()
+            "install_esbuild" -> installEsbuildWasm()
+            "install_android_jar" -> installAndroidJar()
             "install_ecj" -> installEcj()
             "install_dx" -> installDx()
             "install_pyodide" -> installPyodide()
 
-            else -> false to "إجراء غير معروف: $action (inspect, install_all, install_typescript, install_ecj, install_dx, install_pyodide)"
+            else -> false to "إجراء غير معروف: $action (inspect, install_all, install_pyodide, install_typescript, install_esbuild, install_android_jar, install_ecj, install_dx)"
         }
     }
 

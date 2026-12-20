@@ -11,8 +11,6 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
-import androidx.compose.ui.draw.alpha
-import androidx.compose.ui.draw.scale
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -98,7 +96,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
@@ -112,6 +112,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import coil.compose.rememberAsyncImagePainter
+import com.yahea.bot.automation.TermuxBridgeManager
 import com.yahea.bot.data.AttachmentItem
 import com.yahea.bot.data.BotEntity
 import com.yahea.bot.data.ChatMessageEntity
@@ -150,6 +151,8 @@ fun ChatScreen(viewModel: MainViewModel) {
     val accessibilityEnabled by viewModel.accessibilityEnabled.collectAsState()
     val overlayEnabled by viewModel.overlayEnabled.collectAsState()
     val batteryIgnored by viewModel.batteryOptimizationIgnored.collectAsState()
+    val termuxInstalled by viewModel.termuxInstalled.collectAsState()
+    val termuxPermissionGranted by viewModel.termuxPermissionGranted.collectAsState()
     val googleLoggedIn by viewModel.googleAccountLoggedIn.collectAsState()
     val toastMsg by viewModel.toastMessage.collectAsState()
 
@@ -192,6 +195,18 @@ fun ChatScreen(viewModel: MainViewModel) {
             viewModel.addCameraCapturedFile(file)
         }
         pendingCameraFile = null
+    }
+
+    val termuxPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        viewModel.refreshPermissionsState()
+        if (granted) {
+            viewModel.showToast("تم منح صلاحية جسر Termux ✓")
+            viewModel.refreshTermuxStatus(runLiveProbe = true)
+        } else {
+            viewModel.showToast("يمكنك منحها يدوياً من معلومات التطبيق ← الأذونات ← أذونات إضافية.")
+        }
     }
 
     LaunchedEffect(toastMsg) {
@@ -256,6 +271,7 @@ fun ChatScreen(viewModel: MainViewModel) {
                         isSpeaking = isSpeaking,
                         accessibilityEnabled = accessibilityEnabled,
                         googleLoggedIn = googleLoggedIn,
+                        termuxReady = termuxInstalled && termuxPermissionGranted,
                         onToggleLiveVision = { viewModel.toggleLiveVision() },
                         onCaptureScreenPrompt = {
                             viewModel.sendMessage(
@@ -267,6 +283,7 @@ fun ChatScreen(viewModel: MainViewModel) {
                         onOpenTerminal = {
                             viewModel.refreshWorkspaceFiles()
                             viewModel.inspectToolchain()
+                            viewModel.refreshTermuxStatus(runLiveProbe = false)
                             showTerminalWorkspaceDialog = true
                         },
                         onOpenGoogleLogin = { showGoogleLoginDialog = true },
@@ -546,7 +563,7 @@ fun ChatScreen(viewModel: MainViewModel) {
                                             }
                                         )
                                         DropdownMenuItem(
-                                            text = { Text("إرسال ملف (PDF / DOCX / XLSX / HTML / أي ملف)", color = MonoColors.PureWhite) },
+                                            text = { Text("إرسال ملف (PDF / DOCX / XLSX / HTML / فيديو / صوت)", color = MonoColors.PureWhite) },
                                             leadingIcon = { Icon(Icons.Default.AttachFile, null, tint = MonoColors.PureWhite) },
                                             onClick = {
                                                 showAttachMenu = false
@@ -592,9 +609,7 @@ fun ChatScreen(viewModel: MainViewModel) {
                                     modifier = Modifier
                                         .size(40.dp)
                                         .clip(CircleShape)
-                                        .background(
-                                            if (isListening) MonoColors.PureWhite else MonoColors.GlassFrostMid
-                                        )
+                                        .background(if (isListening) MonoColors.PureWhite else MonoColors.GlassFrostMid)
                                 ) {
                                     Icon(
                                         imageVector = if (isListening) Icons.Default.GraphicEq else Icons.Default.Mic,
@@ -620,8 +635,7 @@ fun ChatScreen(viewModel: MainViewModel) {
                                         .size(40.dp)
                                         .clip(CircleShape)
                                         .background(
-                                            if (agentState.isRunning || canSend) MonoColors.PureWhite
-                                            else Color(0x28FFFFFF)
+                                            if (agentState.isRunning || canSend) MonoColors.PureWhite else Color(0x28FFFFFF)
                                         )
                                 ) {
                                     Icon(
@@ -705,6 +719,13 @@ fun ChatScreen(viewModel: MainViewModel) {
                     overlayEnabled = overlayEnabled,
                     batteryIgnored = batteryIgnored,
                     isHudRunning = isHudRunning,
+                    termuxInstalled = termuxInstalled,
+                    termuxPermissionGranted = termuxPermissionGranted,
+                    onRequestTermuxPermission = {
+                        termuxPermLauncher.launch(TermuxBridgeManager.PERMISSION_RUN_COMMAND)
+                    },
+                    onOpenTermuxApp = { viewModel.openTermuxApp() },
+                    onCopyTermuxEnableCmd = { viewModel.copyTermuxEnableCommand() },
                     onToggleHud = { viewModel.toggleFloatingHud() },
                     onRefresh = { viewModel.refreshPermissionsState() },
                     onDismiss = { showPermissionsSheet = false }
@@ -838,19 +859,13 @@ private fun LiveStreamingBubble(
     val pulseScale by infiniteTransition.animateFloat(
         initialValue = 0.78f,
         targetValue = 1.22f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 850, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
+        animationSpec = infiniteRepeatable(animation = tween(850, easing = LinearEasing), repeatMode = RepeatMode.Reverse),
         label = "pulse_scale"
     )
     val shimmerAlpha by infiniteTransition.animateFloat(
         initialValue = 0.45f,
         targetValue = 1.0f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 900, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
+        animationSpec = infiniteRepeatable(animation = tween(900, easing = LinearEasing), repeatMode = RepeatMode.Reverse),
         label = "shimmer_alpha"
     )
     val dot1 by infiniteTransition.animateFloat(
@@ -866,10 +881,7 @@ private fun LiveStreamingBubble(
     val secs = elapsedSeconds % 60L
     val timerLabel = if (mins > 0) "${mins}د ${secs}ث" else "${secs}ث"
 
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.Start
-    ) {
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Start) {
         GlassContainer(
             shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp, bottomStart = 6.dp, bottomEnd = 20.dp),
             brightVariant = false,
@@ -877,10 +889,7 @@ private fun LiveStreamingBubble(
             modifier = Modifier.fillMaxWidth(0.95f)
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(
-                    verticalAlignment = Alignment.Top,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
+                Row(verticalAlignment = Alignment.Top, modifier = Modifier.fillMaxWidth()) {
                     Box(
                         modifier = Modifier
                             .padding(top = 3.dp)
@@ -910,11 +919,7 @@ private fun LiveStreamingBubble(
                             Box(Modifier.size(4.dp).alpha(dot2).clip(CircleShape).background(MonoColors.WhiteSecondary))
                             Box(Modifier.size(4.dp).alpha(dot1).clip(CircleShape).background(MonoColors.WhiteSecondary))
                             Spacer(Modifier.width(4.dp))
-                            Text(
-                                text = "الوقت المنقضي: $timerLabel",
-                                color = MonoColors.WhiteMuted,
-                                fontSize = 10.sp
-                            )
+                            Text("الوقت المنقضي: $timerLabel", color = MonoColors.WhiteMuted, fontSize = 10.sp)
                         }
                     }
                     Spacer(Modifier.width(6.dp))
@@ -923,12 +928,7 @@ private fun LiveStreamingBubble(
                         shape = RoundedCornerShape(10.dp),
                         modifier = Modifier.clickable { onStop() }
                     ) {
-                        Text(
-                            "إيقاف",
-                            color = MonoColors.PureWhite,
-                            fontSize = 10.sp,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                        )
+                        Text("إيقاف", color = MonoColors.PureWhite, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp))
                     }
                 }
 
@@ -942,31 +942,12 @@ private fun LiveStreamingBubble(
                             .padding(8.dp)
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                Icons.Default.Psychology,
-                                null,
-                                tint = MonoColors.PureWhite,
-                                modifier = Modifier
-                                    .size(15.dp)
-                                    .alpha(shimmerAlpha)
-                            )
+                            Icon(Icons.Default.Psychology, null, tint = MonoColors.PureWhite, modifier = Modifier.size(15.dp).alpha(shimmerAlpha))
                             Spacer(Modifier.width(6.dp))
-                            Text(
-                                "جاري التفكير (بث حي)...",
-                                color = MonoColors.PureWhite,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.alpha(shimmerAlpha)
-                            )
+                            Text("جاري التفكير (بث حي)...", color = MonoColors.PureWhite, fontSize = 11.sp, fontWeight = FontWeight.Bold, modifier = Modifier.alpha(shimmerAlpha))
                         }
                         Spacer(Modifier.height(4.dp))
-                        Text(
-                            text = liveThoughts,
-                            color = MonoColors.WhiteSecondary,
-                            fontSize = 11.sp,
-                            lineHeight = 16.sp,
-                            softWrap = true
-                        )
+                        Text(liveThoughts, color = MonoColors.WhiteSecondary, fontSize = 11.sp, lineHeight = 16.sp, softWrap = true)
                     }
                 }
 
@@ -983,12 +964,7 @@ private fun LiveStreamingBubble(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(Icons.Default.PhoneAndroid, null, tint = MonoColors.PureWhite, modifier = Modifier.size(13.dp))
                             Spacer(Modifier.width(5.dp))
-                            Text(
-                                "الخطوات المنفذة (${liveTools.size}):",
-                                color = MonoColors.PureWhite,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold
-                            )
+                            Text("الخطوات المنفذة (${liveTools.size}):", color = MonoColors.PureWhite, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                         }
                         liveTools.takeLast(14).forEachIndexed { idx, log ->
                             val realNum = (liveTools.size - minOf(liveTools.size, 14)) + idx + 1
@@ -1032,9 +1008,7 @@ private fun TopGlassBar(
     onOpenPermissions: () -> Unit
 ) {
     Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 10.dp, vertical = 8.dp),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
@@ -1047,18 +1021,10 @@ private fun TopGlassBar(
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(
-                    modifier = Modifier
-                        .size(28.dp)
-                        .clip(CircleShape)
-                        .background(MonoColors.PureWhite),
+                    modifier = Modifier.size(28.dp).clip(CircleShape).background(MonoColors.PureWhite),
                     contentAlignment = Alignment.Center
                 ) {
-                    Icon(
-                        Icons.Default.SmartToy,
-                        contentDescription = null,
-                        tint = MonoColors.PureBlack,
-                        modifier = Modifier.size(17.dp)
-                    )
+                    Icon(Icons.Default.SmartToy, null, tint = MonoColors.PureBlack, modifier = Modifier.size(17.dp))
                 }
                 Spacer(Modifier.width(7.dp))
                 Column(modifier = Modifier.weight(1f)) {
@@ -1070,9 +1036,7 @@ private fun TopGlassBar(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    val spec = activeBot?.let {
-                        ModelCapabilityResolver.resolveThinkingSpec(it.modelId, null)
-                    }
+                    val spec = activeBot?.let { ModelCapabilityResolver.resolveThinkingSpec(it.modelId, null) }
                     val thinkingTag = when (spec?.type) {
                         ThinkingSupportType.LEVEL -> " • ${ThinkingLevelOption.fromApi(activeBot?.thinkingLevel).apiValue}"
                         ThinkingSupportType.BUDGET -> " • ذكاء ${activeBot?.thinkingBudget ?: -1}"
@@ -1086,16 +1050,12 @@ private fun TopGlassBar(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-                Icon(Icons.Default.ExpandMore, contentDescription = null, tint = MonoColors.WhiteSecondary, modifier = Modifier.size(16.dp))
+                Icon(Icons.Default.ExpandMore, null, tint = MonoColors.WhiteSecondary, modifier = Modifier.size(16.dp))
             }
         }
 
-        GlassContainer(
-            shape = CircleShape,
-            padding = 9.dp,
-            onClick = onOpenBotSettings
-        ) {
-            Icon(Icons.Default.Tune, contentDescription = "ذكاء النموذج", tint = MonoColors.PureWhite, modifier = Modifier.size(19.dp))
+        GlassContainer(shape = CircleShape, padding = 9.dp, onClick = onOpenBotSettings) {
+            Icon(Icons.Default.Tune, "ذكاء النموذج", tint = MonoColors.PureWhite, modifier = Modifier.size(19.dp))
         }
 
         GlassContainer(
@@ -1105,35 +1065,20 @@ private fun TopGlassBar(
             onClick = onOpenKeysModels
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Default.Key, contentDescription = "المفاتيح", tint = MonoColors.PureWhite, modifier = Modifier.size(17.dp))
+                Icon(Icons.Default.Key, "المفاتيح", tint = MonoColors.PureWhite, modifier = Modifier.size(17.dp))
                 Spacer(Modifier.width(4.dp))
-                Text(
-                    text = "$activeKeysCount/$totalKeysCount",
-                    color = MonoColors.PureWhite,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold
-                )
+                Text("$activeKeysCount/$totalKeysCount", color = MonoColors.PureWhite, fontSize = 11.sp, fontWeight = FontWeight.Bold)
             }
         }
 
-        GlassContainer(
-            shape = CircleShape,
-            brightVariant = isHudRunning,
-            padding = 9.dp,
-            onClick = onToggleHud
-        ) {
-            Icon(Icons.Default.Layers, contentDescription = "نافذة عائمة", tint = MonoColors.PureWhite, modifier = Modifier.size(19.dp))
+        GlassContainer(shape = CircleShape, brightVariant = isHudRunning, padding = 9.dp, onClick = onToggleHud) {
+            Icon(Icons.Default.Layers, "نافذة عائمة", tint = MonoColors.PureWhite, modifier = Modifier.size(19.dp))
         }
 
-        GlassContainer(
-            shape = CircleShape,
-            brightVariant = accessibilityEnabled,
-            padding = 9.dp,
-            onClick = onOpenPermissions
-        ) {
+        GlassContainer(shape = CircleShape, brightVariant = accessibilityEnabled, padding = 9.dp, onClick = onOpenPermissions) {
             Icon(
                 if (accessibilityEnabled) Icons.Default.PhoneAndroid else Icons.Default.Settings,
-                contentDescription = "الصلاحيات",
+                "الصلاحيات",
                 tint = MonoColors.PureWhite,
                 modifier = Modifier.size(19.dp)
             )
@@ -1151,6 +1096,7 @@ private fun LiveStatusStrip(
     isSpeaking: Boolean,
     accessibilityEnabled: Boolean,
     googleLoggedIn: Boolean,
+    termuxReady: Boolean,
     onToggleLiveVision: () -> Unit,
     onCaptureScreenPrompt: () -> Unit,
     onOpenTerminal: () -> Unit,
@@ -1168,17 +1114,12 @@ private fun LiveStatusStrip(
     ) {
         val isLive = activeBot?.liveVisionEnabled == true
 
-        GlassContainer(
-            shape = RoundedCornerShape(14.dp),
-            brightVariant = isLive,
-            padding = 7.dp,
-            onClick = onToggleLiveVision
-        ) {
+        GlassContainer(shape = RoundedCornerShape(14.dp), brightVariant = isLive, padding = 7.dp, onClick = onToggleLiveVision) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Default.RemoveRedEye, null, tint = MonoColors.PureWhite, modifier = Modifier.size(15.dp))
                 Spacer(Modifier.width(5.dp))
                 Text(
-                    text = if (isLive) "رؤية لحظية: نشطة" else "رؤية لحظية",
+                    if (isLive) "رؤية لحظية: نشطة" else "رؤية لحظية",
                     color = MonoColors.PureWhite,
                     fontSize = 11.sp,
                     fontWeight = if (isLive) FontWeight.Bold else FontWeight.Normal
@@ -1186,68 +1127,37 @@ private fun LiveStatusStrip(
             }
         }
 
-        GlassContainer(
-            shape = RoundedCornerShape(14.dp),
-            padding = 7.dp,
-            onClick = onCaptureScreenPrompt
-        ) {
+        GlassContainer(shape = RoundedCornerShape(14.dp), padding = 7.dp, onClick = onCaptureScreenPrompt) {
             Text("تحليل الشاشة الآن", color = MonoColors.PureWhite, fontSize = 11.sp)
         }
 
-        GlassContainer(
-            shape = RoundedCornerShape(14.dp),
-            padding = 7.dp,
-            onClick = onOpenTerminal
-        ) {
+        GlassContainer(shape = RoundedCornerShape(14.dp), brightVariant = termuxReady, padding = 7.dp, onClick = onOpenTerminal) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Default.Terminal, null, tint = MonoColors.PureWhite, modifier = Modifier.size(14.dp))
                 Spacer(Modifier.width(4.dp))
-                Text("الترسانة والذاكرة", color = MonoColors.PureWhite, fontSize = 11.sp)
+                Text(if (termuxReady) "الترسانة • Termux ✓" else "الترسانة وTermux", color = MonoColors.PureWhite, fontSize = 11.sp)
             }
         }
 
-        GlassContainer(
-            shape = RoundedCornerShape(14.dp),
-            brightVariant = googleLoggedIn,
-            padding = 7.dp,
-            onClick = onOpenGoogleLogin
-        ) {
+        GlassContainer(shape = RoundedCornerShape(14.dp), brightVariant = googleLoggedIn, padding = 7.dp, onClick = onOpenGoogleLogin) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Default.Public, null, tint = MonoColors.PureWhite, modifier = Modifier.size(14.dp))
                 Spacer(Modifier.width(4.dp))
-                Text(
-                    if (googleLoggedIn) "بحث Google: بحسابك ✓" else "ربط حساب Google",
-                    color = MonoColors.PureWhite,
-                    fontSize = 11.sp
-                )
+                Text(if (googleLoggedIn) "بحث Google: بحسابك ✓" else "ربط حساب Google", color = MonoColors.PureWhite, fontSize = 11.sp)
             }
         }
 
         if (!accessibilityEnabled) {
-            GlassContainer(
-                shape = RoundedCornerShape(14.dp),
-                brightVariant = true,
-                padding = 7.dp,
-                onClick = onOpenPermissions
-            ) {
+            GlassContainer(shape = RoundedCornerShape(14.dp), brightVariant = true, padding = 7.dp, onClick = onOpenPermissions) {
                 Text("تفعيل التحكم بالهاتف ↗", color = MonoColors.PureWhite, fontSize = 11.sp, fontWeight = FontWeight.Bold)
             }
         }
 
         if (agentIsRunning || isListening || isSpeaking) {
-            GlassContainer(
-                shape = RoundedCornerShape(14.dp),
-                brightVariant = true,
-                padding = 7.dp,
-                onClick = onStop
-            ) {
+            GlassContainer(shape = RoundedCornerShape(14.dp), brightVariant = true, padding = 7.dp, onClick = onStop) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     if (agentIsRunning) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(13.dp),
-                            strokeWidth = 2.dp,
-                            color = MonoColors.PureWhite
-                        )
+                        CircularProgressIndicator(modifier = Modifier.size(13.dp), strokeWidth = 2.dp, color = MonoColors.PureWhite)
                         Spacer(Modifier.width(6.dp))
                     }
                     Text(
@@ -1279,35 +1189,19 @@ private fun EmptyGlassWelcome(
     onOpenKeys: () -> Unit
 ) {
     Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(24.dp),
+        modifier = Modifier.fillMaxSize().padding(24.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
-        GlassContainer(
-            shape = CircleShape,
-            brightVariant = true,
-            padding = 22.dp
-        ) {
-            Icon(
-                Icons.Default.SmartToy,
-                contentDescription = null,
-                tint = MonoColors.PureWhite,
-                modifier = Modifier.size(44.dp)
-            )
+        GlassContainer(shape = CircleShape, brightVariant = true, padding = 22.dp) {
+            Icon(Icons.Default.SmartToy, null, tint = MonoColors.PureWhite, modifier = Modifier.size(44.dp))
         }
         Spacer(Modifier.height(16.dp))
-        Text(
-            text = bot?.name ?: "Monolith BOT",
-            color = MonoColors.PureWhite,
-            fontSize = 20.sp,
-            fontWeight = FontWeight.Bold
-        )
+        Text(bot?.name ?: "Monolith BOT", color = MonoColors.PureWhite, fontSize = 20.sp, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(6.dp))
         Text(
             text = bot?.description?.ifBlank { null }
-                ?: "ترسانة ذكاء اصطناعي متكاملة: Python 3، مختبر WebView، TypeScript، SQLite، ذاكرة دائمة، بحث عالمي، والتحكم بالهاتف.",
+                ?: "ترسانة متكاملة: جسر Termux الكامل، Git، Python 3، esbuild، TypeScript ES2022/DOM، FFmpeg/OCR، بناء APK، أتمتة Chromium، والتحكم بالهاتف.",
             color = MonoColors.WhiteSecondary,
             fontSize = 13.sp
         )
@@ -1334,9 +1228,9 @@ private fun EmptyGlassWelcome(
         }
 
         val suggestions = listOf(
-            "افحص جاهزية أدوات التطوير في بيئتي وأعطني التقرير" to false,
-            "صمم لي لعبة HTML5 تفاعلية في workspace واختبرها عبر WebView وأرسلها لي" to false,
-            "شغّل تحليلاً رياضياً بـ Python مع رسم بياني بـ Matplotlib وافحصه" to false,
+            "افحص اتصال جسر Termux وجميع الأدوات المثبتة والمفقودة فيه" to false,
+            "اختبر Python 3 وTypeScript مع console.log وأعطني التقرير الفعلي" to false,
+            "صمم صفحة ويب تفاعلية واختبرها عبر browser_automate مع فحص Console/Network" to false,
             "انظر للشاشة الآن وأخبرني ماذا يظهر عليها" to true
         )
         suggestions.forEach { (prompt, withScreen) ->
@@ -1344,9 +1238,7 @@ private fun EmptyGlassWelcome(
                 shape = RoundedCornerShape(16.dp),
                 padding = 12.dp,
                 onClick = { onQuickPrompt(prompt, withScreen) },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 4.dp)
+                modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
             ) {
                 Text(prompt, color = MonoColors.PureWhite, fontSize = 12.sp)
             }
@@ -1386,10 +1278,7 @@ private fun MessageGlassBubble(
         runCatching { uiJson.decodeFromString<List<ToolExecutionLog>>(message.toolLogsJson) }.getOrDefault(emptyList())
     }
 
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = if (isUser) Arrangement.End else Arrangement.Start
-    ) {
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = if (isUser) Arrangement.End else Arrangement.Start) {
         GlassContainer(
             shape = RoundedCornerShape(
                 topStart = 20.dp,
@@ -1415,12 +1304,7 @@ private fun MessageGlassBubble(
                         Spacer(Modifier.width(5.dp))
                         Text("عملية التفكير", color = MonoColors.WhiteSecondary, fontSize = 11.sp, fontWeight = FontWeight.Medium)
                         Spacer(Modifier.width(4.dp))
-                        Icon(
-                            if (showThoughts) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                            null,
-                            tint = MonoColors.WhiteSecondary,
-                            modifier = Modifier.size(15.dp)
-                        )
+                        Icon(if (showThoughts) Icons.Default.ExpandLess else Icons.Default.ExpandMore, null, tint = MonoColors.WhiteSecondary, modifier = Modifier.size(15.dp))
                     }
                     AnimatedVisibility(visible = showThoughts) {
                         Text(
@@ -1449,24 +1333,12 @@ private fun MessageGlassBubble(
                         Spacer(Modifier.width(5.dp))
                         Text("الخطوات المنفذة (${toolLogs.size})", color = MonoColors.WhiteSecondary, fontSize = 11.sp)
                         Spacer(Modifier.width(4.dp))
-                        Icon(
-                            if (showTools) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                            null,
-                            tint = MonoColors.WhiteSecondary,
-                            modifier = Modifier.size(15.dp)
-                        )
+                        Icon(if (showTools) Icons.Default.ExpandLess else Icons.Default.ExpandMore, null, tint = MonoColors.WhiteSecondary, modifier = Modifier.size(15.dp))
                     }
                     AnimatedVisibility(visible = showTools) {
-                        Column(
-                            modifier = Modifier.padding(top = 6.dp, bottom = 8.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
+                        Column(modifier = Modifier.padding(top = 6.dp, bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             toolLogs.forEachIndexed { idx, log ->
-                                Text(
-                                    text = "${idx + 1}. ${if (log.success) "✓" else "✕"} ${log.summary}",
-                                    color = MonoColors.WhiteSecondary,
-                                    fontSize = 11.sp
-                                )
+                                Text("${idx + 1}. ${if (log.success) "✓" else "✕"} ${log.summary}", color = MonoColors.WhiteSecondary, fontSize = 11.sp)
                             }
                         }
                     }
@@ -1496,45 +1368,24 @@ private fun MessageGlassBubble(
                                         )
                                         if (isUploading) {
                                             Box(
-                                                modifier = Modifier
-                                                    .matchParentSize()
-                                                    .background(Color(0xA6000000)),
+                                                modifier = Modifier.matchParentSize().background(Color(0xA6000000)),
                                                 contentAlignment = Alignment.Center
                                             ) {
                                                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                                    CircularProgressIndicator(
-                                                        modifier = Modifier.size(28.dp),
-                                                        strokeWidth = 2.5.dp,
-                                                        color = MonoColors.PureWhite
-                                                    )
+                                                    CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 2.5.dp, color = MonoColors.PureWhite)
                                                     Spacer(Modifier.height(6.dp))
                                                     Text(uploadStatus ?: "جاري الرفع...", color = MonoColors.PureWhite, fontSize = 11.sp)
                                                 }
                                             }
                                         }
                                     }
-                                    Row(
-                                        modifier = Modifier.padding(top = 4.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                    ) {
-                                        Text(
-                                            "حفظ الصورة",
-                                            color = MonoColors.WhiteSecondary,
-                                            fontSize = 11.sp,
-                                            modifier = Modifier.clickable { onSaveAttachment(att) }
-                                        )
-                                        Text(
-                                            "مشاركة",
-                                            color = MonoColors.WhiteSecondary,
-                                            fontSize = 11.sp,
-                                            modifier = Modifier.clickable { onShareAttachment(att) }
-                                        )
+                                    Row(modifier = Modifier.padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        Text("حفظ الصورة", color = MonoColors.WhiteSecondary, fontSize = 11.sp, modifier = Modifier.clickable { onSaveAttachment(att) })
+                                        Text("مشاركة", color = MonoColors.WhiteSecondary, fontSize = 11.sp, modifier = Modifier.clickable { onShareAttachment(att) })
                                     }
                                 }
                             } else {
-                                val isHtmlFile = FileUtils.isHtmlAttachment(
-                                    FileUtils.AttachmentItemLike(att.displayName, att.mimeType)
-                                )
+                                val isHtmlFile = FileUtils.isHtmlAttachment(FileUtils.AttachmentItemLike(att.displayName, att.mimeType))
                                 Surface(
                                     color = MonoColors.GlassFrostSubtle,
                                     shape = RoundedCornerShape(12.dp),
@@ -1543,11 +1394,7 @@ private fun MessageGlassBubble(
                                     Column(modifier = Modifier.fillMaxWidth().padding(10.dp)) {
                                         Row(verticalAlignment = Alignment.CenterVertically) {
                                             if (isUploading) {
-                                                CircularProgressIndicator(
-                                                    modifier = Modifier.size(20.dp),
-                                                    strokeWidth = 2.dp,
-                                                    color = MonoColors.PureWhite
-                                                )
+                                                CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp, color = MonoColors.PureWhite)
                                             } else {
                                                 Icon(Icons.Default.InsertDriveFile, null, tint = MonoColors.PureWhite, modifier = Modifier.size(20.dp))
                                             }
@@ -1582,10 +1429,7 @@ private fun MessageGlassBubble(
                                                         if (html.isNotBlank()) onPreviewHtml(html, att.displayName)
                                                     }
                                                 ) {
-                                                    Row(
-                                                        verticalAlignment = Alignment.CenterVertically,
-                                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                                                    ) {
+                                                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)) {
                                                         Icon(Icons.Default.PlayArrow, null, tint = MonoColors.PureBlack, modifier = Modifier.size(13.dp))
                                                         Spacer(Modifier.width(3.dp))
                                                         Text("معاينة الصفحة", color = MonoColors.PureBlack, fontSize = 10.sp, fontWeight = FontWeight.Bold)
@@ -1600,10 +1444,7 @@ private fun MessageGlassBubble(
                                                         if (html.isNotBlank()) onViewFullCode("كود ${att.displayName}", html)
                                                     }
                                                 ) {
-                                                    Row(
-                                                        verticalAlignment = Alignment.CenterVertically,
-                                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                                                    ) {
+                                                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)) {
                                                         Icon(Icons.Default.Code, null, tint = MonoColors.PureWhite, modifier = Modifier.size(13.dp))
                                                         Spacer(Modifier.width(3.dp))
                                                         Text("الكود كاملاً", color = MonoColors.PureWhite, fontSize = 10.sp)
@@ -1632,10 +1473,7 @@ private fun MessageGlassBubble(
 
                 if (sources.isNotEmpty()) {
                     Spacer(Modifier.height(8.dp))
-                    Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
+                    Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         sources.forEach { src ->
                             Surface(
                                 color = MonoColors.GlassFrostSubtle,
@@ -1643,12 +1481,7 @@ private fun MessageGlassBubble(
                                 border = BorderStroke(1.dp, MonoColors.BorderHairline),
                                 modifier = Modifier.clickable { onOpenUrl(src.uri) }
                             ) {
-                                Text(
-                                    text = src.title.take(28),
-                                    color = Color(0xFF7CE8FF),
-                                    fontSize = 10.sp,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                                )
+                                Text(src.title.take(28), color = Color(0xFF7CE8FF), fontSize = 10.sp, modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp))
                             }
                         }
                     }
@@ -1656,54 +1489,15 @@ private fun MessageGlassBubble(
 
                 Spacer(Modifier.height(8.dp))
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        text = FileUtils.formatDateTime(message.timestampMs),
-                        color = MonoColors.WhiteMuted,
-                        fontSize = 10.sp
-                    )
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Icon(
-                            Icons.Default.Refresh,
-                            contentDescription = "إعادة المحاولة",
-                            tint = MonoColors.WhiteSecondary,
-                            modifier = Modifier
-                                .size(16.dp)
-                                .clickable { onRetry() }
-                        )
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text(FileUtils.formatDateTime(message.timestampMs), color = MonoColors.WhiteMuted, fontSize = 10.sp)
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Icon(Icons.Default.Refresh, "إعادة المحاولة", tint = MonoColors.WhiteSecondary, modifier = Modifier.size(16.dp).clickable { onRetry() })
                         if (!isUser) {
-                            Icon(
-                                Icons.AutoMirrored.Filled.VolumeUp,
-                                contentDescription = "نطق",
-                                tint = MonoColors.WhiteSecondary,
-                                modifier = Modifier
-                                    .size(16.dp)
-                                    .clickable { onSpeak() }
-                            )
+                            Icon(Icons.AutoMirrored.Filled.VolumeUp, "نطق", tint = MonoColors.WhiteSecondary, modifier = Modifier.size(16.dp).clickable { onSpeak() })
                         }
-                        Icon(
-                            Icons.Default.ContentCopy,
-                            contentDescription = "نسخ",
-                            tint = MonoColors.WhiteSecondary,
-                            modifier = Modifier
-                                .size(15.dp)
-                                .clickable { onCopy() }
-                        )
-                        Icon(
-                            Icons.Default.DeleteOutline,
-                            contentDescription = "حذف",
-                            tint = MonoColors.WhiteSecondary,
-                            modifier = Modifier
-                                .size(16.dp)
-                                .clickable { onRequestDelete() }
-                        )
+                        Icon(Icons.Default.ContentCopy, "نسخ", tint = MonoColors.WhiteSecondary, modifier = Modifier.size(15.dp).clickable { onCopy() })
+                        Icon(Icons.Default.DeleteOutline, "حذف", tint = MonoColors.WhiteSecondary, modifier = Modifier.size(16.dp).clickable { onRequestDelete() })
                     }
                 }
             }
