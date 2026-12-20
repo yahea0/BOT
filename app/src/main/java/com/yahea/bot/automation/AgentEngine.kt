@@ -1296,7 +1296,7 @@ class AgentEngine(
                     if (!wOk) {
                         ToolExecOutput(false, "Python (Termux)", wMsg)
                     } else {
-                        val (ok, out) = termuxBridge.execPersistent("python3 '$tmpPy'; __EC=$?; rm -f '$tmpPy'; exit $__EC", timeoutSec)
+                        val (ok, out) = termuxBridge.execPersistent("python3 '$tmpPy'; __EC=\$?; rm -f '$tmpPy'; exit \$__EC", timeoutSec)
                         ToolExecOutput(ok, "تنفيذ Python 3 (Termux)", out)
                     }
                 } else {
@@ -1768,7 +1768,7 @@ class AgentEngine(
             append("\n• الجهاز: Realme GT Master Edition • Android 13 (arm64-v8a) | الدقة: ${dm.widthPixels}x${dm.heightPixels} | راعِ ترشيد الـ RAM عند تشغيل المهام الثقيلة.")
             append("\n• التحكم بالهاتف: ${if (accActive) "نشط وجاهز (الإيماءات، الإشعارات، الحافظة، Intent)" else "غير مفعل"}")
             append("\n• جسر Termux الرسمي (RUN_COMMAND): ${when {
-                tmInstalled && tmPerm -> "متصل ومصرح به ✓ (استخدم termux_status لفحص الأدوات المثبتة، وtermux_fs للوصول لكل ملفات ~/ و$PREFIX/، وtermux_exec لأوامر Linux/ARM64، وtermux_transfer لنقل الملفات بين workspace وTermux!)"
+                tmInstalled && tmPerm -> "متصل ومصرح به ✓ (استخدم termux_status لفحص الأدوات المثبتة، وtermux_fs للوصول لكل ملفات ~/ و\$PREFIX/، وtermux_exec لأوامر Linux/ARM64، وtermux_transfer لنقل الملفات بين workspace وTermux!)"
                 tmInstalled -> "مثبت لكن يحتاج منح صلاحية RUN_COMMAND وتفعيل allow-external-apps = true من شاشة الصلاحيات."
                 else -> "غير مثبت."
             }}")
@@ -1862,7 +1862,7 @@ class AgentEngine(
             // === جسر Termux الكامل والأدوات الجديدة ===
             list += toolSchema("termux_status", "يفحص اتصال جسر Termux والصلاحية وتخزين ~/storage وجميع الأدوات المثبتة والمفقودة.")
             list += toolSchema("termux_exec", "ينفذ أوامر Linux/ARM64 الحقيقية داخل Termux بجلسة مستمرة تحفظ cd وexport وتحمي من حد Binder 100KB (يحفظ المخرجات الضخمة في ~/.monolith_logs/).", mapOf("command" to "STRING", "timeout_seconds" to "INTEGER", "workdir" to "STRING", "stdin" to "STRING", "open_in_termux_ui" to "BOOLEAN", "reset_session" to "BOOLEAN"), listOf("command"))
-            list += toolSchema("termux_fs", "وصول كامل لجميع ملفات Termux (~/ و$PREFIX/ و~/storage/): list, tree, stat, read, write, append, patch, grep (يفضّل rg), find (يفضّل fd), mkdir, delete, move, copy, chmod.", mapOf("action" to "STRING", "path" to "STRING", "dest_path" to "STRING", "content" to "STRING", "old_text" to "STRING", "new_text" to "STRING", "pattern" to "STRING", "start_line" to "INTEGER", "end_line" to "INTEGER", "max_depth" to "INTEGER", "mode" to "STRING"), listOf("action", "path"))
+            list += toolSchema("termux_fs", "وصول كامل لجميع ملفات Termux (~/ و\$PREFIX/ و~/storage/): list, tree, stat, read, write, append, patch, grep (يفضّل rg), find (يفضّل fd), mkdir, delete, move, copy, chmod.", mapOf("action" to "STRING", "path" to "STRING", "dest_path" to "STRING", "content" to "STRING", "old_text" to "STRING", "new_text" to "STRING", "pattern" to "STRING", "start_line" to "INTEGER", "end_line" to "INTEGER", "max_depth" to "INTEGER", "mode" to "STRING"), listOf("action", "path"))
             list += toolSchema("termux_transfer", "ينقل أي ملف (نصي أو ثنائي) بين workspace وTermux مع تحقق SHA-256 (direction: workspace_to_termux | termux_to_workspace).", mapOf("direction" to "STRING", "workspace_path" to "STRING", "termux_path" to "STRING"), listOf("direction", "workspace_path", "termux_path"))
             list += toolSchema("termux_background", "يدير العمليات والخوادم الطويلة في خلفية Termux: start, list, read_log, stop.", mapOf("action" to "STRING", "command" to "STRING", "process_id" to "STRING", "tail_lines" to "INTEGER"), listOf("action"))
             list += toolSchema("termux_setup_tools", "يثبّت حزم الترسانة تلقائياً داخل Termux: core, dev, web, media, ocr (يشمل العربية ara.traineddata), android_build (يشمل android-33.jar), network (ssh/rsync/adb), search (rg/fd/ruff/eslint/prettier), all.", mapOf("suite" to "STRING"), listOf("suite"))
