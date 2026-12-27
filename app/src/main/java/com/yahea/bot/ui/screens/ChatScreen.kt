@@ -48,6 +48,7 @@ import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.AttachFile
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
@@ -144,6 +145,7 @@ fun ChatScreen(viewModel: MainViewModel) {
     val apiKeys by viewModel.apiKeys.collectAsState()
     val models by viewModel.models.collectAsState()
     val agentState by viewModel.agentState.collectAsState()
+    val skydiveState by viewModel.skydiveState.collectAsState()
     val isListening by viewModel.isListening.collectAsState()
     val partialTranscript by viewModel.partialTranscript.collectAsState()
     val isSpeaking by viewModel.isSpeaking.collectAsState()
@@ -274,6 +276,12 @@ fun ChatScreen(viewModel: MainViewModel) {
                         accessibilityEnabled = accessibilityEnabled,
                         googleLoggedIn = googleLoggedIn,
                         termuxReady = termuxInstalled && termuxPermissionGranted,
+                        skydiveActive = skydiveState.isActive,
+                        onToggleSkydive = {
+                            val prompt = inputText.trim()
+                            viewModel.toggleSkydive(prompt)
+                            if (prompt.isNotEmpty()) inputText = ""
+                        },
                         onToggleLiveVision = { viewModel.toggleLiveVision() },
                         onCaptureScreenPrompt = {
                             viewModel.sendMessage(
@@ -1113,6 +1121,8 @@ private fun LiveStatusStrip(
     accessibilityEnabled: Boolean,
     googleLoggedIn: Boolean,
     termuxReady: Boolean,
+    skydiveActive: Boolean,
+    onToggleSkydive: () -> Unit,
     onToggleLiveVision: () -> Unit,
     onCaptureScreenPrompt: () -> Unit,
     onOpenTerminal: () -> Unit,
@@ -1129,6 +1139,29 @@ private fun LiveStatusStrip(
         verticalAlignment = Alignment.CenterVertically
     ) {
         val isLive = activeBot?.liveVisionEnabled == true
+
+        GlassContainer(
+            shape = RoundedCornerShape(14.dp),
+            brightVariant = skydiveActive,
+            padding = 7.dp,
+            onClick = onToggleSkydive
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    Icons.Default.Bolt,
+                    null,
+                    tint = if (skydiveActive) Color(0xFF7CE8FF) else MonoColors.PureWhite,
+                    modifier = Modifier.size(15.dp)
+                )
+                Spacer(Modifier.width(4.dp))
+                Text(
+                    if (skydiveActive) "Skydive: مباشر ●" else "Skydive سريع",
+                    color = if (skydiveActive) Color(0xFF7CE8FF) else MonoColors.PureWhite,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
 
         GlassContainer(shape = RoundedCornerShape(14.dp), brightVariant = isLive, padding = 7.dp, onClick = onToggleLiveVision) {
             Row(verticalAlignment = Alignment.CenterVertically) {

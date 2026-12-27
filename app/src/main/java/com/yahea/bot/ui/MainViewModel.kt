@@ -10,6 +10,7 @@ import androidx.lifecycle.viewModelScope
 import com.yahea.bot.BotApplication
 import com.yahea.bot.automation.AgentUiState
 import com.yahea.bot.automation.BotAccessibilityService
+import com.yahea.bot.automation.SkydiveState
 import com.yahea.bot.automation.TermuxBridgeManager
 import com.yahea.bot.data.ApiKeyEntity
 import com.yahea.bot.data.BotEntity
@@ -83,6 +84,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val agentState: StateFlow<AgentUiState> = container.agentEngine.state
+    val skydiveState: StateFlow<SkydiveState> = container.skydiveEngine.state
     val isListening: StateFlow<Boolean> = container.voiceManager.isListening
     val partialTranscript: StateFlow<String> = container.voiceManager.partialText
     val isSpeaking: StateFlow<Boolean> = container.voiceManager.isSpeaking
@@ -168,6 +170,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
+    }
+
+    fun toggleSkydive(initialPrompt: String = "") {
+        val botId = activeBot.value?.id ?: "default-monolith-agent"
+        if (skydiveState.value.isActive && initialPrompt.isBlank()) {
+            container.skydiveEngine.stopSession("تم إيقاف Skydive")
+        } else {
+            container.skydiveEngine.startSession(
+                botId = botId,
+                initialPrompt = initialPrompt,
+                onFeedback = { msg -> _toastMessage.value = msg }
+            )
+        }
+    }
+
+    fun steerSkydive(text: String) {
+        container.skydiveEngine.steerTask(text)
     }
 
     fun refreshPermissionsState() {

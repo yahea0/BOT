@@ -15,16 +15,31 @@ import android.graphics.Rect
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.provider.Settings
+import android.util.Base64
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
+import java.io.ByteArrayOutputStream
 import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 
 data class InstalledAppInfo(
@@ -41,7 +56,50 @@ data class CapturedNotification(
     val timestampMs: Long
 )
 
+data class FastScreenEvent(
+    val packageName: String,
+    val eventType: Int,
+    val timestampMs: Long
+)
+
+data class FastUiSnapshot(
+    val packageName: String,
+    val hash: Int,
+    val width: Int,
+    val height: Int,
+    val compactText: String,
+    val interactiveCount: Int
+)
+
+data class FastClickResult(
+    val ok: Boolean,
+    val message: String,
+    val x: Float = -1f,
+    val y: Float = -1f
+)
+
+data class AutoClickWatcher(
+    val id: String,
+    val targets: List<String>,
+    val exactMatch: Boolean,
+    val once: Boolean,
+    val label: String,
+    val expiresAtMs: Long,
+    @Volatile var lastHitSignature: String = "",
+    @Volatile var lastHitAtMs: Long = 0L,
+    @Volatile var hitCount: Int = 0
+)
+
 class BotAccessibilityService : AccessibilityService() {
+
+    private val watcherExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "SkydiveReflexWatcher").apply { isDaemon = true }
+    }
+    private val lastScreenshotReqMs = AtomicLong(0L)
+    private val screenshotInFlight = AtomicBoolean(false)
+    @Volatile
+    private var lastCachedJpegBase64: String? = null
+    private val lastWatcherScanMs = AtomicLong(0L)
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -51,16 +109,127 @@ class BotAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        val pkg = event?.packageName?.toString()
-        if (!pkg.isNullOrBlank()) {
+        val pkg = event?.packageName?.toString().orEmpty()
+        if (pkg.isNotBlank()) {
             _currentPackage.value = pkg
         }
 
-        if (event?.eventType == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED) {
+        val type = event?.eventType ?: 0
+        if (type == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED && event != null) {
             captureNotificationEvent(event)
         }
 
-        _lastScreenEventMs.value = System.currentTimeMillis()
+        val now = System.currentTimeMillis()
+        _lastScreenEventMs.value = now
+
+        if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+            type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
+            type == AccessibilityEvent.TYPE_VIEW_SCROLLED ||
+            type == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED ||
+            type == AccessibilityEvent.TYPE_WINDOWS_CHANGED
+        ) {
+            _fastEvents.tryEmit(FastScreenEvent(pkg, type, now))
+
+            // رد الفعل المحلي الفوري (<15ms) عند وجود مراقبي أزرار نشطين
+            if (autoClickWatchers.isNotEmpty() && pkg != packageName) {
+                val forceScan = type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+                    type == AccessibilityEvent.TYPE_WINDOWS_CHANGED
+                val last = lastWatcherScanMs.get()
+                if (forceScan || (now - last >= 35L)) {
+                    if (lastWatcherScanMs.compareAndSet(last, now) || forceScan) {
+                        watcherExecutor.execute {
+                            runCatching { scanAndTriggerAutoClickWatchers() }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun scanAndTriggerAutoClickWatchers() {
+        val now = System.currentTimeMillis()
+        // تنظيف المراقبين المنتهية صلاحيتهم
+        for (w in autoClickWatchers) {
+            if (now > w.expiresAtMs) autoClickWatchers.remove(w)
+        }
+        if (autoClickWatchers.isEmpty()) return
+
+        val startNano = SystemClock.elapsedRealtime()
+        val nodes = collectInteractiveAppNodes()
+        if (nodes.isEmpty()) return
+
+        val rect = Rect()
+        for (watcher in autoClickWatchers) {
+            if (now > watcher.expiresAtMs) {
+                autoClickWatchers.remove(watcher)
+                continue
+            }
+            for (node in nodes) {
+                if (!node.isVisibleToUser) continue
+                if (node.packageName?.toString() == packageName) continue
+
+                val text = node.text?.toString()?.trim().orEmpty()
+                val desc = node.contentDescription?.toString()?.trim().orEmpty()
+                val viewId = node.viewIdResourceName?.trim().orEmpty()
+                val viewIdShort = viewId.substringAfterLast('/')
+
+                if (text.isEmpty() && desc.isEmpty() && viewIdShort.isEmpty()) continue
+
+                val matched = watcher.targets.firstOrNull { rawTarget ->
+                    val tgt = rawTarget.trim()
+                    if (tgt.isEmpty()) false
+                    else if (tgt.contains(":id/")) {
+                        viewId.equals(tgt, ignoreCase = true)
+                    } else if (watcher.exactMatch) {
+                        text.equals(tgt, ignoreCase = true) ||
+                            desc.equals(tgt, ignoreCase = true) ||
+                            viewIdShort.equals(tgt, ignoreCase = true)
+                    } else {
+                        text.contains(tgt, ignoreCase = true) ||
+                            desc.contains(tgt, ignoreCase = true) ||
+                            viewIdShort.equals(tgt, ignoreCase = true)
+                    }
+                } ?: continue
+
+                node.getBoundsInScreen(rect)
+                if (rect.isEmpty) continue
+
+                val sig = "${text}_${desc}_${rect.centerX()}_${rect.centerY()}"
+                if (!watcher.once && sig == watcher.lastHitSignature && (now - watcher.lastHitAtMs) < 900L) {
+                    continue
+                }
+
+                // منع تكرار الضغط للمراقب ذي المرة الواحدة
+                if (watcher.once && !autoClickWatchers.remove(watcher)) {
+                    continue
+                }
+
+                watcher.lastHitSignature = sig
+                watcher.lastHitAtMs = now
+                watcher.hitCount++
+
+                var clickable: AccessibilityNodeInfo? = node
+                while (clickable != null && !clickable.isClickable) {
+                    clickable = clickable.parent
+                }
+                val actionOk = clickable?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true
+                if (!actionOk) {
+                    dispatchInstantTapNoWait(rect.exactCenterX(), rect.exactCenterY())
+                }
+
+                val latencyMs = (SystemClock.elapsedRealtime() - startNano).coerceAtLeast(1L)
+                val shownLabel = (text.ifBlank { desc.ifBlank { matched } }).take(24)
+                watcherTriggeredListener?.invoke(watcher, shownLabel, rect.exactCenterX(), rect.exactCenterY(), latencyMs)
+                return
+            }
+        }
+    }
+
+    private fun dispatchInstantTapNoWait(x: Float, y: Float) {
+        val (cx, cy) = clampToScreen(x, y)
+        val path = Path().apply { moveTo(cx, cy) }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, 35L)
+        dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
     }
 
     private fun captureNotificationEvent(event: AccessibilityEvent) {
@@ -114,13 +283,262 @@ class BotAccessibilityService : AccessibilityService() {
     override fun onUnbind(intent: Intent?): Boolean {
         activeInstance = null
         _isRunning.value = false
+        clearAutoClickWatchers()
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
         activeInstance = null
         _isRunning.value = false
+        clearAutoClickWatchers()
+        runCatching { watcherExecutor.shutdownNow() }
         super.onDestroy()
+    }
+
+    /**
+     * التقاط سريع جداً بصيغة JPEG مع احترام حد Android 13 (333ms) تلقائياً.
+     */
+    suspend fun captureScreenFastJpegBase64(
+        maxDim: Int = 540,
+        quality: Int = 46,
+        waitForSlot: Boolean = false
+    ): String? {
+        val now = System.currentTimeMillis()
+        val elapsed = now - lastScreenshotReqMs.get()
+        if (elapsed < 370L) {
+            if (!waitForSlot) return lastCachedJpegBase64
+            delay(370L - elapsed)
+        }
+        if (!screenshotInFlight.compareAndSet(false, true)) {
+            return lastCachedJpegBase64
+        }
+        lastScreenshotReqMs.set(System.currentTimeMillis())
+
+        return try {
+            val fresh = withTimeoutOrNull(2200L) {
+                suspendCancellableCoroutine<String?> { cont ->
+                    try {
+                        takeScreenshot(
+                            Display.DEFAULT_DISPLAY,
+                            mainExecutor,
+                            object : TakeScreenshotCallback {
+                                override fun onSuccess(screenshot: ScreenshotResult) {
+                                    var encoded: String? = null
+                                    val buffer = screenshot.hardwareBuffer
+                                    try {
+                                        val hwBitmap = Bitmap.wrapHardwareBuffer(buffer, screenshot.colorSpace)
+                                        if (hwBitmap != null) {
+                                            val sw = hwBitmap.copy(Bitmap.Config.ARGB_8888, false)
+                                            hwBitmap.recycle()
+                                            if (sw != null) {
+                                                val w = sw.width
+                                                val h = sw.height
+                                                val scaled = if (w > maxDim || h > maxDim) {
+                                                    val ratio = maxDim.toFloat() / maxOf(w, h).toFloat()
+                                                    Bitmap.createScaledBitmap(
+                                                        sw,
+                                                        (w * ratio).toInt().coerceAtLeast(1),
+                                                        (h * ratio).toInt().coerceAtLeast(1),
+                                                        true
+                                                    )
+                                                } else sw
+                                                val out = ByteArrayOutputStream(28 * 1024)
+                                                scaled.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(25, 85), out)
+                                                if (scaled !== sw) sw.recycle()
+                                                scaled.recycle()
+                                                encoded = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+                                            }
+                                        }
+                                    } catch (_: Exception) {
+                                    } finally {
+                                        buffer.close()
+                                    }
+                                    if (cont.isActive) cont.resume(encoded)
+                                }
+
+                                override fun onFailure(errorCode: Int) {
+                                    if (cont.isActive) cont.resume(null)
+                                }
+                            }
+                        )
+                    } catch (_: Exception) {
+                        if (cont.isActive) cont.resume(null)
+                    }
+                }
+            }
+            if (!fresh.isNullOrBlank()) {
+                lastCachedJpegBase64 = fresh
+                fresh
+            } else {
+                lastCachedJpegBase64
+            }
+        } finally {
+            screenshotInFlight.set(false)
+        }
+    }
+
+    fun dumpFastUiSnapshot(): FastUiSnapshot {
+        val dm = resources.displayMetrics
+        val pkg = rootInActiveWindow?.packageName?.toString() ?: _currentPackage.value
+        val sb = StringBuilder(1600)
+        val nodes = collectInteractiveAppNodes()
+        var count = 0
+        val rect = Rect()
+
+        for (node in nodes) {
+            if (!node.isVisibleToUser) continue
+            val isPass = node.isPassword
+            val text = if (isPass) "***" else node.text?.toString()?.replace("\n", " ")?.trim().orEmpty()
+            val desc = node.contentDescription?.toString()?.replace("\n", " ")?.trim().orEmpty()
+            val hint = node.hintText?.toString()?.replace("\n", " ")?.trim().orEmpty()
+            val viewId = node.viewIdResourceName?.substringAfterLast("/")?.trim().orEmpty()
+
+            val interactive = node.isClickable || node.isEditable || node.isScrollable || node.isCheckable
+            if (text.isEmpty() && desc.isEmpty() && hint.isEmpty() && !interactive) continue
+
+            node.getBoundsInScreen(rect)
+            if (rect.width() <= 0 || rect.height() <= 0) continue
+
+            val cls = node.className?.toString()?.substringAfterLast(".") ?: "V"
+            val fl = buildString {
+                if (node.isClickable) append('C')
+                if (node.isEditable) append('E')
+                if (node.isScrollable) append('S')
+                if (node.isChecked) append('K')
+            }
+            sb.append(cls.take(10))
+            if (text.isNotEmpty()) sb.append(" \"${text.take(42)}\"")
+            if (desc.isNotEmpty() && desc != text) sb.append(" d=\"${desc.take(32)}\"")
+            if (hint.isNotEmpty() && text.isEmpty()) sb.append(" h=\"${hint.take(24)}\"")
+            if (viewId.isNotEmpty()) sb.append(" #$viewId")
+            if (fl.isNotEmpty()) sb.append(" [$fl]")
+            sb.append(" (${rect.centerX()},${rect.centerY()})\n")
+            count++
+            if (count >= 75) break
+        }
+        val compact = sb.toString().trim()
+        return FastUiSnapshot(
+            packageName = pkg,
+            hash = ("$pkg|$compact").hashCode(),
+            width = dm.widthPixels,
+            height = dm.heightPixels,
+            compactText = compact,
+            interactiveCount = count
+        )
+    }
+
+    suspend fun tapFast(x: Float, y: Float, durationMs: Long = 35L): Boolean {
+        val (cx, cy) = clampToScreen(x, y)
+        val path = Path().apply { moveTo(cx, cy) }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(25L, 120L))
+        return dispatchSingleGestureFast(GestureDescription.Builder().addStroke(stroke).build(), timeoutMs = 800L)
+    }
+
+    suspend fun tapNormalizedFast(xThousand: Float, yThousand: Float): Pair<Boolean, Pair<Int, Int>> {
+        val dm = resources.displayMetrics
+        val realX = (xThousand.coerceIn(0f, 1000f) / 1000f) * dm.widthPixels.toFloat()
+        val realY = (yThousand.coerceIn(0f, 1000f) / 1000f) * dm.heightPixels.toFloat()
+        val ok = tapFast(realX, realY)
+        return ok to (realX.toInt() to realY.toInt())
+    }
+
+    suspend fun swipeFast(
+        startX: Float,
+        startY: Float,
+        endX: Float,
+        endY: Float,
+        durationMs: Long = 170L
+    ): Boolean {
+        val (sx, sy) = clampToScreen(startX, startY)
+        val (ex, ey) = clampToScreen(endX, endY)
+        val path = Path().apply {
+            moveTo(sx, sy)
+            lineTo(ex, ey)
+        }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(80L, 600L))
+        return dispatchSingleGestureFast(GestureDescription.Builder().addStroke(stroke).build(), timeoutMs = 1100L)
+    }
+
+    suspend fun clickElementFast(query: String, exactMatch: Boolean = false): FastClickResult {
+        val alternatives = query.split('|').map { it.trim() }.filter { it.isNotEmpty() }
+        if (alternatives.isEmpty()) return FastClickResult(false, "نص البحث فارغ.")
+
+        val allNodes = collectInteractiveAppNodes()
+        var targetNode: AccessibilityNodeInfo? = null
+
+        // المرحلة 1: مطابقة دقيقة
+        for (alt in alternatives) {
+            targetNode = allNodes.firstOrNull { node ->
+                if (!node.isVisibleToUser) return@firstOrNull false
+                val t = node.text?.toString()?.trim().orEmpty()
+                val d = node.contentDescription?.toString()?.trim().orEmpty()
+                val idShort = node.viewIdResourceName?.substringAfterLast("/")?.trim().orEmpty()
+                t.equals(alt, true) || d.equals(alt, true) || idShort.equals(alt, true)
+            }
+            if (targetNode != null) break
+        }
+
+        // المرحلة 2: مطابقة جزئية إن لم يكن exactMatch
+        if (targetNode == null && !exactMatch) {
+            for (alt in alternatives) {
+                targetNode = allNodes.firstOrNull { node ->
+                    if (!node.isVisibleToUser) return@firstOrNull false
+                    val t = node.text?.toString()?.trim().orEmpty()
+                    val d = node.contentDescription?.toString()?.trim().orEmpty()
+                    val h = node.hintText?.toString()?.trim().orEmpty()
+                    t.contains(alt, true) || d.contains(alt, true) || h.contains(alt, true)
+                }
+                if (targetNode != null) break
+            }
+        }
+
+        if (targetNode == null) {
+            return FastClickResult(false, "لم يظهر العنصر \"$query\" بعد على الشاشة.")
+        }
+
+        val rect = Rect()
+        targetNode.getBoundsInScreen(rect)
+
+        var clickable: AccessibilityNodeInfo? = targetNode
+        while (clickable != null && !clickable.isClickable) {
+            clickable = clickable.parent
+        }
+        if (clickable != null && clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+            return FastClickResult(true, "تم النقر الفوري على \"$query\".", rect.exactCenterX(), rect.exactCenterY())
+        }
+        if (!rect.isEmpty) {
+            val tapped = tapFast(rect.exactCenterX(), rect.exactCenterY())
+            return FastClickResult(tapped, "نقر بالإحداثيات (${rect.centerX()},${rect.centerY()}) على \"$query\".", rect.exactCenterX(), rect.exactCenterY())
+        }
+        return FastClickResult(false, "تعذر النقر على \"$query\".")
+    }
+
+    suspend fun clickByViewIdFast(viewIdQuery: String): FastClickResult {
+        val clean = viewIdQuery.trim().removePrefix("#")
+        if (clean.isEmpty()) return FastClickResult(false, "view_id فارغ.")
+
+        val nodes = collectInteractiveAppNodes()
+        val matched = nodes.firstOrNull { n ->
+            if (!n.isVisibleToUser) return@firstOrNull false
+            val fullId = n.viewIdResourceName.orEmpty()
+            val shortId = fullId.substringAfterLast('/')
+            fullId.equals(clean, true) || shortId.equals(clean, true) || fullId.endsWith("/$clean", true)
+        } ?: return FastClickResult(false, "لم يُعثر على ID: $clean")
+
+        val rect = Rect()
+        matched.getBoundsInScreen(rect)
+        var clickable: AccessibilityNodeInfo? = matched
+        while (clickable != null && !clickable.isClickable) {
+            clickable = clickable.parent
+        }
+        if (clickable != null && clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+            return FastClickResult(true, "تم النقر الفوري على #$clean.", rect.exactCenterX(), rect.exactCenterY())
+        }
+        if (!rect.isEmpty) {
+            val tapped = tapFast(rect.exactCenterX(), rect.exactCenterY())
+            return FastClickResult(tapped, "نقر بالإحداثيات على #$clean.", rect.exactCenterX(), rect.exactCenterY())
+        }
+        return FastClickResult(false, "تعذر النقر على #$clean.")
     }
 
     suspend fun captureScreenBitmap(): Bitmap? {
@@ -378,6 +796,37 @@ class BotAccessibilityService : AccessibilityService() {
         return sb.toString()
     }
 
+    private fun collectInteractiveAppNodes(): List<AccessibilityNodeInfo> {
+        val result = mutableListOf<AccessibilityNodeInfo>()
+        val roots = mutableListOf<AccessibilityNodeInfo>()
+        try {
+            windows.forEach { w ->
+                if (w.type != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY) {
+                    w.root?.let { r ->
+                        if (r.packageName?.toString() != packageName || w.isActive) {
+                            roots.add(r)
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        if (roots.isEmpty()) {
+            rootInActiveWindow?.let { roots.add(it) }
+        }
+        val queue = ArrayDeque<AccessibilityNodeInfo>(roots)
+        var visited = 0
+        while (queue.isNotEmpty() && visited < 340) {
+            val current = queue.removeFirst()
+            visited++
+            result.add(current)
+            for (i in 0 until current.childCount) {
+                current.getChild(i)?.let { queue.addLast(it) }
+            }
+        }
+        return result
+    }
+
     private fun collectAllAccessibleNodes(): List<AccessibilityNodeInfo> {
         val result = mutableListOf<AccessibilityNodeInfo>()
         val roots = mutableListOf<AccessibilityNodeInfo>()
@@ -401,8 +850,8 @@ class BotAccessibilityService : AccessibilityService() {
         return result
     }
 
-    private suspend fun dispatchSingleGesture(gesture: GestureDescription): Boolean {
-        return withTimeoutOrNull(3500L) {
+    private suspend fun dispatchSingleGestureFast(gesture: GestureDescription, timeoutMs: Long): Boolean {
+        return withTimeoutOrNull(timeoutMs) {
             suspendCancellableCoroutine { cont ->
                 val dispatched = dispatchGesture(
                     gesture,
@@ -422,6 +871,10 @@ class BotAccessibilityService : AccessibilityService() {
                 }
             }
         } ?: false
+    }
+
+    private suspend fun dispatchSingleGesture(gesture: GestureDescription): Boolean {
+        return dispatchSingleGestureFast(gesture, 3500L)
     }
 
     private fun clampToScreen(x: Float, y: Float): Pair<Float, Float> {
@@ -446,17 +899,81 @@ class BotAccessibilityService : AccessibilityService() {
         private val _currentPackage = MutableStateFlow("")
         val currentPackage: StateFlow<String> = _currentPackage.asStateFlow()
 
-        private val notificationBuffer = ArrayDeque<CapturedNotification>(100)
+        private val _fastEvents = MutableSharedFlow<FastScreenEvent>(
+            replay = 0,
+            extraBufferCapacity = 64,
+            onBufferOverflow = BufferOverflow.DROP_OLDEST
+        )
+        val fastEvents: SharedFlow<FastScreenEvent> = _fastEvents.asSharedFlow()
+
+        private val autoClickWatchers = CopyOnWriteArrayList<AutoClickWatcher>()
+
+        @Volatile
+        private var watcherTriggeredListener: ((AutoClickWatcher, String, Float, Float, Long) -> Unit)? = null
+
+        fun setWatcherTriggeredListener(listener: ((AutoClickWatcher, String, Float, Float, Long) -> Unit)?) {
+            watcherTriggeredListener = listener
+        }
+
+        fun registerAutoClickWatcher(
+            targetsRaw: String,
+            exactMatch: Boolean = false,
+            once: Boolean = true,
+            timeoutMs: Long = 20_000L,
+            label: String = ""
+        ): AutoClickWatcher? {
+            val targets = targetsRaw.split('|').map { it.trim() }.filter { it.isNotEmpty() }
+            if (targets.isEmpty()) return null
+            val watcher = AutoClickWatcher(
+                id = UUID.randomUUID().toString().take(8),
+                targets = targets,
+                exactMatch = exactMatch,
+                once = once,
+                label = label.ifBlank { targets.first() },
+                expiresAtMs = System.currentTimeMillis() + timeoutMs.coerceIn(1500L, 120_000L)
+            )
+            autoClickWatchers.add(watcher)
+            // فحص فوري في حالة كان الزر ظاهراً أصلاً على الشاشة الآن!
+            activeInstance?.let { svc ->
+                svc.watcherExecutor.execute {
+                    runCatching { svc.scanAndTriggerAutoClickWatchers() }
+                }
+            }
+            return watcher
+        }
+
+        fun removeAutoClickWatcher(id: String) {
+            autoClickWatchers.removeAll { it.id == id }
+        }
+
+        fun clearAutoClickWatchers() {
+            autoClickWatchers.clear()
+        }
+
+        fun listAutoClickWatchers(): List<AutoClickWatcher> {
+            val now = System.currentTimeMillis()
+            autoClickWatchers.removeAll { now > it.expiresAtMs }
+            return autoClickWatchers.toList()
+        }
 
         /**
-         * جلب جميع التطبيقات المثبتة بدقة عالية (يعمل حتى دون تفعيل خدمة إمكانية الوصول)
-         * يدمج استعلامات LAUNCHER مع getInstalledApplications لإظهار 100% من التطبيقات
+         * انتظار ذكي مبني على أول حدث UI حقيقي بدلاً من sleep أعمى!
          */
+        suspend fun awaitUiChange(timeoutMs: Long, ignorePackage: String = ""): Boolean {
+            return withTimeoutOrNull(timeoutMs) {
+                fastEvents.first { ev ->
+                    ignorePackage.isBlank() || ev.packageName != ignorePackage
+                }
+                true
+            } ?: false
+        }
+
+        private val notificationBuffer = ArrayDeque<CapturedNotification>(100)
+
         fun queryInstalledApps(context: Context, includeSystem: Boolean = false): List<InstalledAppInfo> {
             val pm = context.packageManager
             val map = linkedMapOf<String, InstalledAppInfo>()
 
-            // 1) كل التطبيقات القابلة للتشغيل على الشاشة الرئيسية (بما فيها تطبيقات النظام الظاهرة مثل الكاميرا/يوتيوب/كروم)
             val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
             val launchableResolves = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 pm.queryIntentActivities(
@@ -481,7 +998,6 @@ class BotAccessibilityService : AccessibilityService() {
                 )
             }
 
-            // 2) كل التطبيقات المثبتة الأخرى عبر getInstalledApplications (يظهر التطبيقات غير الموجودة في فئة LAUNCHER أو تطبيقات المستخدم الخلفية)
             val installedApps = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 pm.getInstalledApplications(PackageManager.ApplicationInfoFlags.of(PackageManager.MATCH_UNINSTALLED_PACKAGES.toLong()))
             } else {

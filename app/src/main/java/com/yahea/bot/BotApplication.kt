@@ -10,6 +10,7 @@ import com.yahea.bot.automation.FileIngestionEngine
 import com.yahea.bot.automation.MemoryAndTaskEngine
 import com.yahea.bot.automation.ProactiveScheduler
 import com.yahea.bot.automation.PyodidePythonEngine
+import com.yahea.bot.automation.SkydiveLiveEngine
 import com.yahea.bot.automation.TerminalWorkspaceExecutor
 import com.yahea.bot.automation.TermuxBridgeManager
 import com.yahea.bot.automation.WorkspaceToolExecutor
@@ -163,6 +164,17 @@ class AppContainer(val app: Application) {
         )
     }
     val voiceManager: VoiceManager by lazy { VoiceManager(app) }
+    val skydiveEngine: SkydiveLiveEngine by lazy {
+        SkydiveLiveEngine(
+            context = app,
+            okHttp = okHttpClient,
+            json = json,
+            database = database,
+            keyManager = keyManager,
+            geminiClient = geminiClient,
+            voiceManager = voiceManager
+        )
+    }
     val agentEngine: AgentEngine by lazy {
         AgentEngine(
             context = app,

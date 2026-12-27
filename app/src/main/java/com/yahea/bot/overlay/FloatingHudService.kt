@@ -44,6 +44,7 @@ class FloatingHudService : Service() {
     private var statusTextView: TextView? = null
     private var pillLabelView: TextView? = null
     private var liveVisionBtn: TextView? = null
+    private var skydiveBtn: TextView? = null
     private var stopBtn: TextView? = null
     private var activeBotId: String = "default-monolith-agent"
     private var isExpanded = false
@@ -163,7 +164,13 @@ class FloatingHudService : Service() {
 
         val container = (application as BotApplication).container
 
-        val talkBtn = createActionChip("تحدث مباشر الآن", highlight = true) {
+        val launchSkydiveBtn = createActionChip("⚡ Skydive بث مباشر وتنفيذ فوري", highlight = true) {
+            toggleExpanded(false)
+            container.skydiveEngine.startSession(activeBotId)
+        }
+        skydiveBtn = launchSkydiveBtn
+
+        val talkBtn = createActionChip("تحدث مباشر الآن", highlight = false) {
             container.agentEngine.startDirectVoiceCommand(activeBotId)
         }
         val seeScreenBtn = createActionChip("رؤية وتحليل الشاشة الآن", highlight = false) {
@@ -204,6 +211,7 @@ class FloatingHudService : Service() {
 
         panel.addView(headerRow)
         panel.addView(statusTv)
+        panel.addView(launchSkydiveBtn, verticalSpacingParams())
         panel.addView(talkBtn, verticalSpacingParams())
         panel.addView(seeScreenBtn, verticalSpacingParams())
         panel.addView(liveBtn, verticalSpacingParams())
@@ -263,9 +271,19 @@ class FloatingHudService : Service() {
         serviceScope.launch {
             container.agentEngine.state.collect { st ->
                 statusTextView?.text = st.statusText
-                pillLabelView?.text = if (st.isRunning) "يعمل…" else if (st.liveVisionActive) "يرى ◉" else "BOT"
+                if (!container.skydiveEngine.state.value.isActive) {
+                    pillLabelView?.text = if (st.isRunning) "يعمل…" else if (st.liveVisionActive) "يرى ◉" else "BOT"
+                }
                 liveVisionBtn?.text = if (st.liveVisionActive) "رؤية لحظية: نشطة ◉" else "رؤية لحظية: متوقفة"
                 stopBtn?.visibility = if (st.isRunning) View.VISIBLE else View.GONE
+            }
+        }
+        serviceScope.launch {
+            container.skydiveEngine.state.collect { sd ->
+                skydiveBtn?.text = if (sd.isActive) "⏹ إيقاف Skydive المباشر" else "⚡ Skydive بث مباشر وتنفيذ فوري"
+                if (sd.isActive) {
+                    pillLabelView?.text = "⚡ LIVE"
+                }
             }
         }
     }
